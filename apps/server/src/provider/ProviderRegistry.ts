@@ -51,6 +51,7 @@ import {
   type ProviderMaintenanceCapabilities,
   latestProviderVersionCacheKeys,
 } from "@t3tools/provider-core/server/maintenanceResolver";
+import { resolveUsageLimitsAfterProbe } from "@t3tools/provider-core/server/usageLimits";
 import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 
 export type ProviderMaintenanceActionKind = "update";
@@ -375,6 +376,48 @@ const carrySavedAntigravityAccount = (
   };
 };
 
+const mergeAntigravityUsageLimits = (input: {
+  readonly previousProvider: ServerProvider;
+  readonly nextProvider: ServerProvider;
+  readonly clearAntigravityAccount: boolean;
+  readonly savedAccount: Pick<ServerProvider, "auth" | "status" | "message"> | undefined;
+}): ServerProvider["usageLimits"] => {
+  const { previousProvider, nextProvider, clearAntigravityAccount, savedAccount } = input;
+  const antigravity = ProviderDriverKind.make("antigravity");
+  if (nextProvider.driver !== antigravity) {
+    return nextProvider.usageLimits;
+  }
+  const previousEmail = previousProvider.auth.email?.trim().toLowerCase() || undefined;
+  const nextEmail = nextProvider.auth.email?.trim().toLowerCase() || undefined;
+  const verificationRequired =
+    nextProvider.auth.verificationRequired === true ||
+    nextProvider.auth.verificationUrl !== undefined ||
+    savedAccount?.auth.verificationRequired === true ||
+    savedAccount?.auth.verificationUrl !== undefined;
+  if (
+    previousProvider.driver !== antigravity ||
+    previousProvider.auth.status === "unauthenticated" ||
+    clearAntigravityAccount ||
+    !nextProvider.enabled ||
+    (!nextProvider.installed && nextProvider.status !== "warning") ||
+    nextProvider.status === "disabled" ||
+    (previousProvider.auth.type !== undefined &&
+      nextProvider.auth.type !== undefined &&
+      previousProvider.auth.type !== nextProvider.auth.type) ||
+    (previousEmail === undefined && nextEmail !== undefined) ||
+    verificationRequired
+  ) {
+    return nextProvider.usageLimits;
+  }
+  if (nextProvider.usageLimits === undefined) {
+    return previousProvider.usageLimits;
+  }
+  return resolveUsageLimitsAfterProbe({
+    published: previousProvider.usageLimits,
+    probed: nextProvider.usageLimits,
+  });
+};
+
 export const mergeProviderSnapshot = (
   previousProvider: ServerProvider | undefined,
   nextProvider: ServerProvider,
@@ -390,6 +433,12 @@ export const mergeProviderSnapshot = (
   const savedAccount = clearAntigravityAccount
     ? undefined
     : carrySavedAntigravityAccount(previousProvider, nextProvider);
+  const usageLimits = mergeAntigravityUsageLimits({
+    previousProvider,
+    nextProvider,
+    clearAntigravityAccount,
+    savedAccount,
+  });
   const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;
   const models = mergeProviderModels(
     nextProvider,
@@ -408,6 +457,7 @@ export const mergeProviderSnapshot = (
   return {
     ...(savedAccount?.status === "ready" ? nextWithoutMessage : nextProvider),
     ...savedAccount,
+    ...(usageLimits !== undefined ? { usageLimits } : {}),
     models,
     ...(nextProvider.workspaceSnapshots !== undefined
       ? { workspaceSnapshots: nextProvider.workspaceSnapshots }

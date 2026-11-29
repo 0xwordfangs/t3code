@@ -218,6 +218,37 @@ const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
 );
 
+class PendingAntigravityReservations extends Context.Reference<
+  Array<Effect.Effect<void>> | undefined
+>("t3/orchestration-v2/PendingAntigravityReservations", { defaultValue: () => undefined }) {}
+
+const withAntigravityReservations = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.suspend(() => {
+    const pending: Array<Effect.Effect<void>> = [];
+    return effect.pipe(
+      Effect.provideService(PendingAntigravityReservations, pending),
+      Effect.ensuring(
+        Effect.suspend(() =>
+          Effect.forEach(pending.splice(0), (release) => release, { discard: true }),
+        ),
+      ),
+    );
+  });
+
+const registerAntigravityReservation = Effect.fnUntraced(function* (
+  release: Effect.Effect<void> | undefined,
+) {
+  if (release === undefined) return;
+  const pending = yield* PendingAntigravityReservations;
+  if (pending !== undefined) {
+    pending.push(release);
+  } else {
+    yield* release;
+  }
+});
+
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
   "OrchestratorDispatchError",
   {
@@ -2589,7 +2620,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               Effect.exit(providerAdapters.get(decision.modelSelection.instanceId)),
             ))
           ) {
+            yield* registerAntigravityReservation(decision.releaseReservation);
             modelSelection = decision.modelSelection;
+          } else if (decision?.releaseReservation !== undefined) {
+            yield* decision.releaseReservation;
           }
         }
       }
@@ -3402,7 +3436,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     },
     (effect, threadId, options?) =>
-      effect.pipe(
+      withAntigravityReservations(effect).pipe(
         Effect.catch((cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId)),
       ),
   );
@@ -7910,6 +7944,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             Effect.exit(providerAdapters.get(preflight.modelSelection.instanceId)),
           ))
         ) {
+          yield* registerAntigravityReservation(preflight.releaseReservation);
           modelSelection = preflight.modelSelection;
           if (
             activeProviderInstanceId !== undefined &&
@@ -7918,6 +7953,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ) {
             projection = yield* getProjectionWithPendingEvents(command.threadId, events);
           }
+        } else if (preflight?.releaseReservation !== undefined) {
+          yield* preflight.releaseReservation;
         }
       }
     }
@@ -16232,168 +16269,185 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
-    const plan = yield* dispatchOnce(command, sideChatIds).pipe(
-      Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
-      Effect.filterOrFail(
-        (planned) =>
-          planned.events.length > 0 ||
-          isUnobservedAcknowledgement(command) ||
-          command.type === "thread.background-work.settle" ||
-          // A stale visit changes no read state.
-          command.type === "thread.visit" ||
-          // A read can answer a watch again before a push's reopen lands; nothing is left to clear.
-          command.type === "thread.pull-request-watch.checks-reopen" ||
-          command.type === "thread.interrupt.unresponsive" ||
-          command.type === "thread.stop" ||
-          command.type === "subagent.stop" ||
-          // Closing a share again, or after it ended, is not an error.
-          command.type === "thread.guest-share.close" ||
-          (command.type === "thread.delete" && command.onlyIfUnused === true),
-        (_planned) =>
-          new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "Command produced no domain events.",
-          }),
-      ),
-      Effect.catch((cause) =>
-        Effect.gen(function* () {
-          // Refusals depend on modes the user can change; a recorded rejection would block the retry.
-          if (
-            cause._tag === "OrchestratorThreadAboveModeLimitError" ||
-            cause._tag === "OrchestratorRuntimeModeAboveCeilingError"
-          ) {
-            return yield* cause;
-          }
-          // Resolving a turn's policy refuses the same way, from inside the decision.
-          const ceiling = runtimePolicyCeilingCause(cause);
-          if (ceiling !== undefined) {
-            const { threadId, runtimeMode, maxRuntimeMode, organization } = ceiling;
-            return yield* new OrchestratorRuntimeModeAboveCeilingError({
-              commandId: command.commandId,
-              threadId,
-              refused: "turn",
-              runtimeMode,
-              maxRuntimeMode,
-              organization,
+    const commitOutcome = yield* withAntigravityReservations(
+      Effect.gen(function* () {
+        const plan = yield* dispatchOnce(command, sideChatIds).pipe(
+          Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
+          Effect.filterOrFail(
+            (planned) =>
+              planned.events.length > 0 ||
+              isUnobservedAcknowledgement(command) ||
+              command.type === "thread.background-work.settle" ||
+              // A stale visit changes no read state.
+              command.type === "thread.visit" ||
+              // A read can answer a watch again before a push's reopen lands; nothing is left to clear.
+              command.type === "thread.pull-request-watch.checks-reopen" ||
+              command.type === "thread.interrupt.unresponsive" ||
+              command.type === "thread.stop" ||
+              command.type === "subagent.stop" ||
+              // Closing a share again, or after it ended, is not an error.
+              command.type === "thread.guest-share.close" ||
+              (command.type === "thread.delete" && command.onlyIfUnused === true),
+            (_planned) =>
+              new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: "Command produced no domain events.",
+              }),
+          ),
+          Effect.catch((cause) =>
+            Effect.gen(function* () {
+              // Refusals depend on modes the user can change; a recorded rejection would block the retry.
+              if (
+                cause._tag === "OrchestratorThreadAboveModeLimitError" ||
+                cause._tag === "OrchestratorRuntimeModeAboveCeilingError"
+              ) {
+                return yield* cause;
+              }
+              // Resolving a turn's policy refuses the same way, from inside the decision.
+              const ceiling = runtimePolicyCeilingCause(cause);
+              if (ceiling !== undefined) {
+                const { threadId, runtimeMode, maxRuntimeMode, organization } = ceiling;
+                return yield* new OrchestratorRuntimeModeAboveCeilingError({
+                  commandId: command.commandId,
+                  threadId,
+                  refused: "turn",
+                  runtimeMode,
+                  maxRuntimeMode,
+                  organization,
+                });
+              }
+              const rejectedAt = yield* DateTime.now;
+              const receipt = yield* eventSink
+                .commitRejectedCommand({
+                  commandId: command.commandId,
+                  threadId: commandThreadId(command),
+                  commandType: command.type,
+                  rejectedAt,
+                  error: cause instanceof Error ? cause.message : String(cause),
+                })
+                .pipe(
+                  Effect.mapError(
+                    (receiptCause) =>
+                      new OrchestratorDispatchError({
+                        commandId: command.commandId,
+                        commandType: command.type,
+                        cause: receiptCause,
+                      }),
+                  ),
+                );
+              if (
+                command.type === "queued-run.edit" &&
+                receipt.status === "rejected" &&
+                cause._tag === "OrchestratorDispatchError"
+              ) {
+                return yield* new OrchestratorCommandRejectedError({
+                  commandId: cause.commandId,
+                  commandType: cause.commandType,
+                  cause: cause.cause,
+                });
+              }
+              return yield* cause;
+            }),
+          ),
+        );
+
+        if (plan.events.length === 0 && plan.effects.length === 0 && cancelledTask === undefined) {
+          // A settle that ended nothing still records its receipt: a replayed Stop
+          // effect then finds it instead of settling work that appeared since.
+          const { resultSequence, inserted } = yield* Effect.gen(function* () {
+            const sequence = yield* eventSink.latestSequence({
+              threadId: commandThreadId(command),
             });
-          }
-          const rejectedAt = yield* DateTime.now;
-          const receipt = yield* eventSink
-            .commitRejectedCommand({
+            const inserted = yield* commandReceipts.insertIfAbsent({
               commandId: command.commandId,
               threadId: commandThreadId(command),
               commandType: command.type,
-              rejectedAt,
-              error: cause instanceof Error ? cause.message : String(cause),
-            })
-            .pipe(
-              Effect.mapError(
-                (receiptCause) =>
-                  new OrchestratorDispatchError({
-                    commandId: command.commandId,
-                    commandType: command.type,
-                    cause: receiptCause,
-                  }),
-              ),
-            );
-          if (
-            command.type === "queued-run.edit" &&
-            receipt.status === "rejected" &&
-            cause._tag === "OrchestratorDispatchError"
-          ) {
-            return yield* new OrchestratorCommandRejectedError({
-              commandId: cause.commandId,
-              commandType: cause.commandType,
-              cause: cause.cause,
+              acceptedAt: yield* DateTime.now,
+              resultSequence: sequence,
+              status: "accepted",
+              error: null,
             });
+            return { resultSequence: sequence, inserted };
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause,
+                }),
+            ),
+          );
+          if (!inserted) {
+            const receipt = yield* mapDispatchError(command)(
+              commandReceipts.getByCommandId(command.commandId),
+            );
+            if (Option.isNone(receipt)) {
+              return yield* new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: "Conflicting receipt is not a thread command receipt.",
+              });
+            }
+            return {
+              _tag: "noop" as const,
+              result: yield* replayCommandReceipt(command, receipt.value),
+            };
           }
-          return yield* cause;
-        }),
-      ),
-    );
-
-    if (plan.events.length === 0 && plan.effects.length === 0 && cancelledTask === undefined) {
-      // A settle that ended nothing still records its receipt: a replayed Stop
-      // effect then finds it instead of settling work that appeared since.
-      const { resultSequence, inserted } = yield* Effect.gen(function* () {
-        const sequence = yield* eventSink.latestSequence({ threadId: commandThreadId(command) });
-        const inserted = yield* commandReceipts.insertIfAbsent({
-          commandId: command.commandId,
-          threadId: commandThreadId(command),
-          commandType: command.type,
-          acceptedAt: yield* DateTime.now,
-          resultSequence: sequence,
-          status: "accepted",
-          error: null,
-        });
-        return { resultSequence: sequence, inserted };
-      }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
-        ),
-      );
-      if (!inserted) {
-        const receipt = yield* mapDispatchError(command)(
-          commandReceipts.getByCommandId(command.commandId),
-        );
-        if (Option.isNone(receipt)) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "Conflicting receipt is not a thread command receipt.",
-          });
+          return {
+            _tag: "noop" as const,
+            result: {
+              sequence: resultSequence,
+              storedEvents: [],
+            } satisfies OrchestratorV2DispatchResult,
+          };
         }
-        return yield* replayCommandReceipt(command, receipt.value);
-      }
-      return {
-        sequence: resultSequence,
-        storedEvents: [],
-      } satisfies OrchestratorV2DispatchResult;
+        const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
+        const committed = yield* eventSink
+          .commitCommand({
+            commandId: command.commandId,
+            threadId: commandThreadId(command),
+            commandType: command.type,
+            acceptedAt,
+            events:
+              cancelledTask === undefined
+                ? plan.events
+                : [
+                    ...plan.events,
+                    yield* makeSystemEvent({
+                      type: "subagent.updated",
+                      threadId: cancelledTask.threadId,
+                      nodeId: cancelledTask.id,
+                      occurredAt: cancelledTask.updatedAt,
+                      payload: cancelledTask,
+                    }).pipe(mapDispatchError(command)),
+                  ],
+            effects: plan.effects,
+            ...(plan.cancelUnsettledEffects === undefined
+              ? {}
+              : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
+            ...(plan.updateDelegatedCompletionOnlyRunId === undefined
+              ? {}
+              : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause,
+                }),
+            ),
+          );
+        return { _tag: "committed" as const, committed };
+      }),
+    );
+    if (commitOutcome._tag === "noop") {
+      return commitOutcome.result;
     }
-    const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
-    const committed = yield* eventSink
-      .commitCommand({
-        commandId: command.commandId,
-        threadId: commandThreadId(command),
-        commandType: command.type,
-        acceptedAt,
-        events:
-          cancelledTask === undefined
-            ? plan.events
-            : [
-                ...plan.events,
-                yield* makeSystemEvent({
-                  type: "subagent.updated",
-                  threadId: cancelledTask.threadId,
-                  nodeId: cancelledTask.id,
-                  occurredAt: cancelledTask.updatedAt,
-                  payload: cancelledTask,
-                }).pipe(mapDispatchError(command)),
-              ],
-        effects: plan.effects,
-        ...(plan.cancelUnsettledEffects === undefined
-          ? {}
-          : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
-        ...(plan.updateDelegatedCompletionOnlyRunId === undefined
-          ? {}
-          : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
-        ),
-      );
+    const { committed } = commitOutcome;
 
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
@@ -16760,6 +16814,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projectId: projection.thread.projectId,
           selection: liveRun.modelSelection,
           triedInstanceIds: excluded,
+          inspect: true,
         });
         if (candidate === null) return yield* recheckSupersededInStore();
         const adapterExit = yield* Effect.exit(
@@ -16776,6 +16831,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const attemptAntigravityQuotaFailover = Effect.fn("Orchestrator.attemptAntigravityQuotaFailover")(
     function* (threadId: ThreadId, failedRunId: RunId, failedAttemptKey: string) {
       let attemptKey: string = failedAttemptKey;
+      let releaseFailoverReservation: Effect.Effect<void> = Effect.void;
       const abortForPendingStop = () => {
         const pendingStop = pendingStopThreads.get(threadId);
         if (pendingStop === undefined) return false;
@@ -16876,8 +16932,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (Exit.isSuccess(adapterExit)) {
             chosenDecision = candidate;
             targetAdapter = adapterExit.value;
+            releaseFailoverReservation = candidate.releaseReservation ?? Effect.void;
             break;
           }
+          yield* candidate.releaseReservation ?? Effect.void;
           excluded.add(candidate.modelSelection.instanceId);
         }
         if (abortForPendingStop()) {
@@ -17492,16 +17550,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return true;
       }).pipe(
         Effect.ensuring(
-          Effect.sync(() => {
-            activeAntigravityFailoverAttempts.delete(failedAttemptKey);
-            selectedAntigravityFailoverAttempts.delete(failedAttemptKey);
-            committingAntigravityFailoverAttempts.delete(failedAttemptKey);
-            if (attemptKey !== failedAttemptKey) {
-              activeAntigravityFailoverAttempts.delete(attemptKey);
-              selectedAntigravityFailoverAttempts.delete(attemptKey);
-              committingAntigravityFailoverAttempts.delete(attemptKey);
-            }
-          }),
+          Effect.suspend(() => releaseFailoverReservation).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                activeAntigravityFailoverAttempts.delete(failedAttemptKey);
+                selectedAntigravityFailoverAttempts.delete(failedAttemptKey);
+                committingAntigravityFailoverAttempts.delete(failedAttemptKey);
+                if (attemptKey !== failedAttemptKey) {
+                  activeAntigravityFailoverAttempts.delete(attemptKey);
+                  selectedAntigravityFailoverAttempts.delete(attemptKey);
+                  committingAntigravityFailoverAttempts.delete(attemptKey);
+                }
+              }),
+            ),
+          ),
         ),
       );
     },

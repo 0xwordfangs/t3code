@@ -2447,6 +2447,141 @@ it.layer(
         assert.isUndefined(mergedHealthy.auth.verificationUrl);
         assert.equal("message" in mergedHealthy, false);
       });
+
+      it("preserves last-known Antigravity usageLimits across restart and probeFailed while isolating accounts and verification", () => {
+        const savedLimits: NonNullable<ServerProvider["usageLimits"]> = {
+          checkedAt: "2026-09-05T00:00:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini 5h",
+              usedPercent: 40,
+              resetsAt: "2026-09-05T05:00:00.000Z",
+            },
+          ],
+        };
+        const aliceSaved: ServerProvider = {
+          ...signedIn,
+          auth: { ...signedIn.auth, email: "alice@example.com" },
+          usageLimits: savedLimits,
+        };
+
+        const mergedBoot = ProviderRegistry.mergeProviderSnapshot(aliceSaved, restartProbe);
+        assert.deepStrictEqual(mergedBoot.usageLimits, savedLimits);
+
+        const mergedPendingRebuild = ProviderRegistry.mergeProviderSnapshot(aliceSaved, {
+          ...restartProbe,
+          installed: false,
+          status: "warning",
+        });
+        assert.deepStrictEqual(mergedPendingRebuild.usageLimits, savedLimits);
+
+        const expiredTokenProbe: ServerProvider = {
+          ...restartProbe,
+          checkedAt: "2026-09-05T02:00:00.000Z",
+          auth: { status: "unknown", type: "oauth-personal", email: "alice@example.com" },
+          usageLimits: {
+            checkedAt: "2026-09-05T02:00:00.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed", message: "Expired access token" },
+          },
+        };
+        const mergedProbeFailed = ProviderRegistry.mergeProviderSnapshot(
+          mergedBoot,
+          expiredTokenProbe,
+        );
+        assert.deepStrictEqual(mergedProbeFailed.usageLimits, savedLimits);
+        assert.isUndefined(mergedProbeFailed.usageLimits?.unavailable);
+
+        const freshLimits: NonNullable<ServerProvider["usageLimits"]> = {
+          checkedAt: "2026-09-05T03:00:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini 5h",
+              usedPercent: 10,
+              resetsAt: "2026-09-05T08:00:00.000Z",
+            },
+          ],
+        };
+        const mergedFresh = ProviderRegistry.mergeProviderSnapshot(mergedProbeFailed, {
+          ...expiredTokenProbe,
+          usageLimits: freshLimits,
+        });
+        assert.deepStrictEqual(mergedFresh.usageLimits, freshLimits);
+
+        const unsupportedLimits: NonNullable<ServerProvider["usageLimits"]> = {
+          checkedAt: "2026-09-05T03:05:00.000Z",
+          windows: [],
+          unavailable: { reason: "unsupported", message: "Not supported." },
+        };
+        assert.deepStrictEqual(
+          ProviderRegistry.mergeProviderSnapshot(aliceSaved, {
+            ...expiredTokenProbe,
+            usageLimits: unsupportedLimits,
+          }).usageLimits,
+          unsupportedLimits,
+        );
+
+        const isolatedCases: ReadonlyArray<{
+          readonly previous: ServerProvider;
+          readonly next: ServerProvider;
+        }> = [
+          {
+            previous: aliceSaved,
+            next: { ...restartProbe, auth: { status: "unauthenticated" } },
+          },
+          {
+            previous: aliceSaved,
+            next: {
+              ...expiredTokenProbe,
+              auth: { status: "unknown", type: "oauth-personal", email: "bob@example.com" },
+            },
+          },
+          {
+            previous: aliceSaved,
+            next: { ...restartProbe, status: "disabled", enabled: false },
+          },
+          {
+            previous: aliceSaved,
+            next: { ...restartProbe, status: "error", installed: false },
+          },
+          {
+            previous: { ...signedIn, usageLimits: savedLimits },
+            next: {
+              ...expiredTokenProbe,
+              auth: { status: "unknown", type: "oauth-business" },
+            },
+          },
+          {
+            previous: { ...signedIn, usageLimits: savedLimits },
+            next: {
+              ...expiredTokenProbe,
+              auth: { status: "unknown", type: "oauth-personal", email: "bob@example.com" },
+            },
+          },
+          {
+            previous: aliceSaved,
+            next: {
+              ...expiredTokenProbe,
+              auth: {
+                status: "unknown",
+                type: "oauth-personal",
+                email: "alice@example.com",
+                verificationRequired: true,
+              },
+            },
+          },
+        ];
+        for (const { previous, next } of isolatedCases) {
+          assert.deepStrictEqual(
+            ProviderRegistry.mergeProviderSnapshot(previous, next).usageLimits,
+            next.usageLimits,
+          );
+        }
+      });
     });
 
     it("fills missing capabilities from the previous provider snapshot", () => {

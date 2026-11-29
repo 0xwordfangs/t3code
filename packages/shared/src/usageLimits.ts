@@ -80,6 +80,78 @@ export function antigravityModelUsedPercent(
   return matching.reduce((max, window) => Math.max(max, window.usedPercent ?? 0), 0);
 }
 
+const ANTIGRAVITY_WEEKLY_WINDOW_MINS = 7 * 24 * 60;
+
+function isAntigravityWeeklyWindow(window: ServerProviderUsageWindow): boolean {
+  return (
+    window.kind === "weekly" ||
+    (window.kind === "other" &&
+      (window.id.trim().toLowerCase().includes("weekly") ||
+        (window.windowDurationMins !== undefined &&
+          window.windowDurationMins >= ANTIGRAVITY_WEEKLY_WINDOW_MINS)))
+  );
+}
+
+function isUsageWindowActive(window: ServerProviderUsageWindow, now: number): boolean {
+  return (
+    !window.resetsAt ||
+    !Number.isFinite(Date.parse(window.resetsAt)) ||
+    Date.parse(window.resetsAt) > now
+  );
+}
+
+function summarizeAntigravityWindowBucket(
+  bucket: readonly ServerProviderUsageWindow[],
+  now: number,
+): { readonly usedPercent: number | null; readonly expiredOnly: boolean } {
+  if (bucket.length === 0) return { usedPercent: null, expiredOnly: false };
+  const active = bucket.filter((window) => isUsageWindowActive(window, now));
+  if (active.length === 0) return { usedPercent: 0, expiredOnly: true };
+  return {
+    usedPercent: active.reduce((max, window) => Math.max(max, window.usedPercent ?? 0), 0),
+    expiredOnly: false,
+  };
+}
+
+export interface AntigravityModelQuotaBreakdown {
+  readonly sessionUsedPercent: number | null;
+  readonly sessionExpiredOnly: boolean;
+  readonly weeklyUsedPercent: number | null;
+  readonly weeklyExpiredOnly: boolean;
+  readonly allExpired: boolean;
+}
+
+export function antigravityModelQuotaBreakdown(
+  provider: ServerProvider | undefined,
+  now: number,
+  model: string,
+): AntigravityModelQuotaBreakdown | null {
+  if (provider?.driver !== "antigravity") return null;
+  const windows = provider.usageLimits?.windows ?? [];
+  const matching = windows.filter(
+    (window) =>
+      antigravityWindowMatchesModel(window.id, model) &&
+      (window.modelIds === undefined || window.modelIds.includes(model)) &&
+      (window.providerIds === undefined || window.providerIds.includes(model.split("/")[0] ?? "")),
+  );
+  if (matching.length === 0) return null;
+  const session = summarizeAntigravityWindowBucket(
+    matching.filter((window) => !isAntigravityWeeklyWindow(window)),
+    now,
+  );
+  const weekly = summarizeAntigravityWindowBucket(
+    matching.filter((window) => isAntigravityWeeklyWindow(window)),
+    now,
+  );
+  return {
+    sessionUsedPercent: session.usedPercent,
+    sessionExpiredOnly: session.expiredOnly,
+    weeklyUsedPercent: weekly.usedPercent,
+    weeklyExpiredOnly: weekly.expiredOnly,
+    allExpired: !matching.some((window) => isUsageWindowActive(window, now)),
+  };
+}
+
 export function exhaustedUsageWindow(
   provider: ServerProvider | undefined,
   now: number,

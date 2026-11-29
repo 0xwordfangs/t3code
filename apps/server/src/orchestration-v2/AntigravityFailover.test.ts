@@ -35,9 +35,11 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -600,6 +602,696 @@ describe("selectAntigravityFailoverCandidate", () => {
       );
     }
   });
+
+  it("ranks candidates by weekly headroom (<90%), then 5h usage, then weekly usage, and treats expired windows as likely-reset 0%", () => {
+    const pastReset = "2026-11-21T11:00:00.000Z";
+    const exhaustedCurrent = makeAntigravityProvider("antigravity", {
+      usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 100 }]),
+    });
+
+    // Weekly < 90% beats weekly >= 90% even when the >= 90% account has 0% 5h usage.
+    const highWeeklyZero5h = makeAntigravityProvider("antigravity_high_weekly", {
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 0 },
+        { id: "gemini-weekly", usedPercent: 95 },
+      ]),
+    });
+    const healthyWeeklyUsed5h = makeAntigravityProvider("antigravity_healthy_weekly", {
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 40 },
+        { id: "gemini-weekly", usedPercent: 20 },
+      ]),
+    });
+    const exhaustedWeeklyPreserved = makeAntigravityProvider("antigravity_weekly_100", {
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 0, resetsAt: pastReset },
+        { id: "gemini-weekly", usedPercent: 100, resetsAt: FUTURE_RESET },
+      ]),
+    });
+    const weeklyBandProviders = [
+      exhaustedCurrent,
+      exhaustedWeeklyPreserved,
+      highWeeklyZero5h,
+      healthyWeeklyUsed5h,
+    ];
+    assert.equal(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: exhaustedCurrent.instanceId, model: "gemini-4-neon" },
+        providers: weeklyBandProviders,
+        settings: settingsForProviders(weeklyBandProviders),
+        nowMs: NOW,
+      })?.toInstanceId,
+      healthyWeeklyUsed5h.instanceId,
+    );
+    // Exhausted weekly (100% with future reset) is still excluded even if 5h expired.
+    const onlyExhaustedWeekly = [exhaustedCurrent, exhaustedWeeklyPreserved];
+    assert.isNull(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: exhaustedCurrent.instanceId, model: "gemini-4-neon" },
+        providers: onlyExhaustedWeekly,
+        settings: settingsForProviders(onlyExhaustedWeekly),
+        nowMs: NOW,
+      }),
+    );
+
+    // Among weekly < 90%, lowest 5h session beats lowest weekly; equal 5h breaks tie by weekly.
+    const low5hHighWeekly = makeAntigravityProvider("antigravity_a", {
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 0 },
+        { id: "gemini-weekly", usedPercent: 80 },
+      ]),
+    });
+    const higher5hLowWeekly = makeAntigravityProvider("antigravity_b", {
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 20 },
+        { id: "gemini-weekly", usedPercent: 10 },
+      ]),
+    });
+    const same5hLowerWeekly = makeAntigravityProvider("antigravity_c", {
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 0 },
+        { id: "gemini-weekly", usedPercent: 30 },
+      ]),
+    });
+    const sessionOrderProviders = [exhaustedCurrent, higher5hLowWeekly, low5hHighWeekly];
+    assert.equal(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: exhaustedCurrent.instanceId, model: "gemini-4-neon" },
+        providers: sessionOrderProviders,
+        settings: settingsForProviders(sessionOrderProviders),
+        nowMs: NOW,
+      })?.toInstanceId,
+      low5hHighWeekly.instanceId,
+    );
+    const weeklyTieBreakProviders = [exhaustedCurrent, low5hHighWeekly, same5hLowerWeekly];
+    assert.equal(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: exhaustedCurrent.instanceId, model: "gemini-4-neon" },
+        providers: weeklyTieBreakProviders,
+        settings: settingsForProviders(weeklyTieBreakProviders),
+        nowMs: NOW,
+      })?.toInstanceId,
+      same5hLowerWeekly.instanceId,
+    );
+
+    // Expired 5h/all windows rank as likely-reset 0%: behind confirmed 0%, ahead of >=1% and unknown.
+    const confirmedZero = makeAntigravityProvider("antigravity_confirmed_0", {
+      usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 0 }]),
+    });
+    const expiredLikelyReset = makeAntigravityProvider("antigravity_expired", {
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 85, resetsAt: pastReset },
+        { id: "gemini-weekly", usedPercent: 100, resetsAt: pastReset },
+      ]),
+    });
+    const activeSmallUsage = makeAntigravityProvider("antigravity_active_1", {
+      usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 1 }]),
+    });
+    const unknownWindows = makeAntigravityProvider("antigravity_unknown", {
+      usageLimits: {
+        checkedAt: "2026-11-21T11:55:00.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed" },
+      },
+    });
+    const pick = (pool: ReadonlyArray<ServerProvider>) =>
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: exhaustedCurrent.instanceId, model: "gemini-4-neon" },
+        providers: [exhaustedCurrent, ...pool],
+        settings: settingsForProviders([exhaustedCurrent, ...pool]),
+        nowMs: NOW,
+      })?.toInstanceId;
+
+    assert.equal(
+      pick([unknownWindows, activeSmallUsage, expiredLikelyReset, confirmedZero]),
+      confirmedZero.instanceId,
+    );
+    assert.equal(
+      pick([unknownWindows, activeSmallUsage, expiredLikelyReset]),
+      expiredLikelyReset.instanceId,
+    );
+    assert.equal(pick([unknownWindows, activeSmallUsage]), activeSmallUsage.instanceId);
+    assert.equal(pick([unknownWindows]), unknownWindows.instanceId);
+  });
+
+  it("breaks equal-quota ties by activeLoadByInstance, then lastUsedAtByInstance, then instanceId, and clears email-mismatched cooldowns", () => {
+    const exhaustedCurrent = makeAntigravityProvider("antigravity", {
+      usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 100 }]),
+    });
+    const a = makeAntigravityProvider("antigravity_a", {
+      usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 0 }]),
+    });
+    const b = makeAntigravityProvider("antigravity_b", {
+      usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 0 }]),
+    });
+    const c = makeAntigravityProvider("antigravity_c", {
+      usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 0 }]),
+    });
+    const providers = [exhaustedCurrent, c, b, a];
+    const settings = settingsForProviders(providers);
+
+    // Fewer active runs wins first.
+    assert.equal(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: exhaustedCurrent.instanceId, model: "gemini-4-neon" },
+        providers,
+        settings,
+        nowMs: NOW,
+        activeLoadByInstance: new Map([
+          [a.instanceId, 2],
+          [b.instanceId, 1],
+          [c.instanceId, 0],
+        ]),
+      })?.toInstanceId,
+      c.instanceId,
+    );
+
+    // Equal load breaks tie by oldest lastUsedAt.
+    assert.equal(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: exhaustedCurrent.instanceId, model: "gemini-4-neon" },
+        providers,
+        settings,
+        nowMs: NOW,
+        activeLoadByInstance: new Map([
+          [a.instanceId, 1],
+          [b.instanceId, 1],
+          [c.instanceId, 1],
+        ]),
+        lastUsedAtByInstance: new Map([
+          [a.instanceId, 300],
+          [b.instanceId, 100],
+          [c.instanceId, 200],
+        ]),
+      })?.toInstanceId,
+      b.instanceId,
+    );
+
+    // Equal load and LRU fall back to localeCompare.
+    assert.equal(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: exhaustedCurrent.instanceId, model: "gemini-4-neon" },
+        providers,
+        settings,
+        nowMs: NOW,
+      })?.toInstanceId,
+      a.instanceId,
+    );
+
+    // Cooldown recorded for alice@example.com does not block bob@example.com on the same slot.
+    const slotAlice = makeAntigravityProvider("antigravity", {
+      auth: { status: "authenticated", type: "oauth-personal", email: "ALICE@example.com" },
+    });
+    const slotBob = makeAntigravityProvider("antigravity", {
+      auth: { status: "authenticated", type: "oauth-personal", email: "bob@example.com" },
+    });
+    const cooldowns = new Map([
+      [
+        AntigravityFailover.antigravityCooldownKey(slotAlice.instanceId, "gemini-4-neon"),
+        { recordedAtMs: NOW - 10_000, untilMs: NOW + 60_000, accountEmail: "alice@example.com" },
+      ],
+    ]);
+    assert.equal(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: slotAlice.instanceId, model: "gemini-4-neon" },
+        providers: [slotAlice, a],
+        settings: settingsForProviders([slotAlice, a]),
+        nowMs: NOW,
+        cooldowns,
+      })?.toInstanceId,
+      a.instanceId,
+    );
+    assert.isNull(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: slotBob.instanceId, model: "gemini-4-neon" },
+        providers: [slotBob, a],
+        settings: settingsForProviders([slotBob, a]),
+        nowMs: NOW,
+        cooldowns,
+      }),
+    );
+  });
+});
+
+describe("AntigravityFailover layer persistence, load spreading, and LRU", () => {
+  const makeRegistryLayer = (providersRef: Ref.Ref<ReadonlyArray<ServerProvider>>) =>
+    Layer.succeed(ProviderRegistry.ProviderRegistry, {
+      getProviders: Ref.get(providersRef),
+      refresh: () => Ref.get(providersRef),
+      refreshInstance: () => Ref.get(providersRef),
+      reloadSecretsAndRefresh: () => Ref.get(providersRef),
+      applySecretAndRefresh: () => Ref.get(providersRef),
+      refreshAfterUpdate: () => Ref.get(providersRef),
+      refreshWorkspaceSnapshot: () => Ref.get(providersRef),
+      invalidateModelCaches: () => Effect.void,
+      refreshModelCatalog: Effect.void,
+      getProviderMaintenanceCapabilitiesForInstance: () => Effect.die("unused"),
+      setProviderMaintenanceActionState: () => Ref.get(providersRef),
+      streamChanges: Stream.empty,
+    });
+
+  it.effect(
+    "persists 7-day cooldowns across simulated restarts, tolerates corrupt JSON, and permanently clears on early-clear or email switch",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-agy-failover-persist-",
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeAntigravityProvider("antigravity", {
+            auth: { status: "authenticated", type: "oauth-personal", email: "alice@example.com" },
+            usageLimits: {
+              checkedAt: "2026-11-21T11:55:00.000Z",
+              windows: [],
+              unavailable: { reason: "probeFailed" },
+            },
+          }),
+          makeAntigravityProvider("antigravity_2", {
+            auth: { status: "authenticated", type: "oauth-personal", email: "backup@example.com" },
+            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 10 }]),
+          }),
+        ]);
+        const configLayer = ServerConfig.layerTest(process.cwd(), baseDir).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        );
+        const stateDir = yield* Effect.map(
+          ServerConfig.ServerConfig,
+          (config) => config.stateDir,
+        ).pipe(Effect.provide(configLayer));
+        const cooldownsFilePath = path.join(stateDir, "antigravity-quota-cooldowns.json");
+        const initialProviders = yield* Ref.get(providersRef);
+        const makeFailoverLayer = () =>
+          AntigravityFailover.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                makeRegistryLayer(providersRef),
+                ServerSettingsService.layerTest(settingsForProviders(initialProviders)),
+                configLayer,
+              ),
+            ),
+          );
+
+        const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+        const tenDaysLater = formatIso(NOW + 10 * 24 * 60 * 60 * 1_000);
+        const selection = {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "claude-opus-5-5",
+        };
+
+        // Record a 10-day reset -> clamped to 7 days (168h) and persisted to disk.
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          yield* failover.recordQuotaExhausted({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            resetAt: tenDaysLater,
+          });
+          assert.isTrue(yield* fs.exists(cooldownsFilePath));
+          yield* TestClock.adjust("25 hours");
+          assert.equal(
+            (yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }))
+              ?.toInstanceId,
+            ProviderInstanceId.make("antigravity_2"),
+          );
+          yield* TestClock.adjust("142 hours"); // 167h elapsed: still active
+          assert.equal(
+            (yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }))
+              ?.toInstanceId,
+            ProviderInstanceId.make("antigravity_2"),
+          );
+        }).pipe(Effect.provide(makeFailoverLayer()));
+
+        // Simulated server restart at 167h reloads the persisted 7d cooldown.
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          assert.equal(
+            (yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }))
+              ?.toInstanceId,
+            ProviderInstanceId.make("antigravity_2"),
+          );
+          // Past 168h (169h total): cooldown clears and is pruned from disk.
+          yield* TestClock.adjust("2 hours");
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+        }).pipe(Effect.provide(makeFailoverLayer()));
+
+        // Early-clear (fresh 0% probe after 60s grace) deletes from RAM + disk so it never resurrects.
+        const nowAfterExpiry = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          yield* failover.recordQuotaExhausted({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            resetAt: formatIso(nowAfterExpiry + 7 * 24 * 60 * 60 * 1_000),
+          });
+          yield* TestClock.adjust("2 minutes");
+          const freshProbeTime = formatIso(
+            yield* Effect.clockWith((clock) => clock.currentTimeMillis),
+          );
+          yield* Ref.update(providersRef, (providers) =>
+            providers.map((provider) =>
+              provider.instanceId === selection.instanceId
+                ? {
+                    ...provider,
+                    usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 0 }], freshProbeTime),
+                  }
+                : provider,
+            ),
+          );
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+
+          // Subsequent usage >0% or probeFailed must NOT resurrect the deleted 7d cooldown.
+          yield* Ref.update(providersRef, (providers) =>
+            providers.map((provider) =>
+              provider.instanceId === selection.instanceId
+                ? {
+                    ...provider,
+                    usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 25 }], freshProbeTime),
+                  }
+                : provider,
+            ),
+          );
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+        }).pipe(Effect.provide(makeFailoverLayer()));
+
+        // Restarting after early-clear also confirms disk file was pruned.
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+        }).pipe(Effect.provide(makeFailoverLayer()));
+
+        // Account email switch permanently clears the old account's 7d cooldown from RAM + disk.
+        const nowBeforeSwitch = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          yield* failover.recordQuotaExhausted({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            resetAt: formatIso(nowBeforeSwitch + 7 * 24 * 60 * 60 * 1_000),
+          });
+          yield* Ref.update(providersRef, (providers) =>
+            providers.map((provider) =>
+              provider.instanceId === selection.instanceId
+                ? {
+                    ...provider,
+                    auth: {
+                      status: "authenticated",
+                      type: "oauth-personal",
+                      email: "bob@example.com",
+                    },
+                    usageLimits: {
+                      checkedAt: formatIso(nowBeforeSwitch),
+                      windows: [],
+                      unavailable: { reason: "probeFailed" },
+                    },
+                  }
+                : provider,
+            ),
+          );
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+        }).pipe(Effect.provide(makeFailoverLayer()));
+
+        // Restarting with email temporarily omitted must not resurrect Alice's cleared cooldown.
+        yield* Ref.update(providersRef, (providers) =>
+          providers.map((provider) =>
+            provider.instanceId === selection.instanceId
+              ? {
+                  ...provider,
+                  auth: { status: "authenticated", type: "oauth-personal" },
+                }
+              : provider,
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+        }).pipe(Effect.provide(makeFailoverLayer()));
+
+        // Corrupt JSON on disk falls back gracefully to an empty map without failing startup.
+        yield* fs.writeFileString(cooldownsFilePath, "{corrupt-json");
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+        }).pipe(Effect.provide(makeFailoverLayer()));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "propagates fiber interruption instead of swallowing it during cooldown disk reads and writes",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const realFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* realFs.makeTempDirectoryScoped({
+          prefix: "t3-agy-failover-interrupt-",
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeAntigravityProvider("antigravity", {
+            auth: { status: "authenticated", type: "oauth-personal", email: "alice@example.com" },
+          }),
+          makeAntigravityProvider("antigravity_2", {
+            auth: { status: "authenticated", type: "oauth-personal", email: "backup@example.com" },
+          }),
+        ]);
+        const configLayer = ServerConfig.layerTest(process.cwd(), baseDir).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        );
+        const stateDir = yield* Effect.map(
+          ServerConfig.ServerConfig,
+          (config) => config.stateDir,
+        ).pipe(Effect.provide(configLayer));
+        const cooldownsFilePath = path.join(stateDir, "antigravity-quota-cooldowns.json");
+        const initialProviders = yield* Ref.get(providersRef);
+
+        const writeEntered = yield* Deferred.make<void>();
+        const blockingWriteFs: FileSystem.FileSystem = {
+          ...realFs,
+          writeFileString: (...args) =>
+            args[0].endsWith("contents.tmp")
+              ? Deferred.succeed(writeEntered, undefined).pipe(Effect.andThen(Effect.never))
+              : realFs.writeFileString(...args),
+        };
+        const writeLayer = AntigravityFailover.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              makeRegistryLayer(providersRef),
+              ServerSettingsService.layerTest(settingsForProviders(initialProviders)),
+              configLayer,
+              Layer.succeed(FileSystem.FileSystem, blockingWriteFs),
+            ),
+          ),
+        );
+        const writeCompleted = yield* Ref.make(false);
+        const writeFiber = yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          yield* failover.recordQuotaExhausted({
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "claude-opus-5-5",
+            resetAt: FUTURE_RESET,
+          });
+          yield* Ref.set(writeCompleted, true);
+        }).pipe(Effect.provide(writeLayer), Effect.forkChild);
+        yield* Deferred.await(writeEntered);
+        yield* Fiber.interrupt(writeFiber);
+        const writeExit = yield* Fiber.await(writeFiber);
+        assert.isTrue(Exit.isFailure(writeExit) && Cause.hasInterruptsOnly(writeExit.cause));
+        assert.isFalse(yield* Ref.get(writeCompleted));
+
+        yield* realFs.makeDirectory(stateDir, { recursive: true });
+        yield* realFs.writeFileString(cooldownsFilePath, '{"version":1,"entries":{}}');
+        const readEntered = yield* Deferred.make<void>();
+        const blockingReadFs: FileSystem.FileSystem = {
+          ...realFs,
+          readFileString: (...args) =>
+            args[0] === cooldownsFilePath
+              ? Deferred.succeed(readEntered, undefined).pipe(Effect.andThen(Effect.never))
+              : realFs.readFileString(...args),
+        };
+        const readLayer = AntigravityFailover.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              makeRegistryLayer(providersRef),
+              ServerSettingsService.layerTest(settingsForProviders(initialProviders)),
+              configLayer,
+              Layer.succeed(FileSystem.FileSystem, blockingReadFs),
+            ),
+          ),
+        );
+        const readCompleted = yield* Ref.make(false);
+        const readFiber = yield* Effect.gen(function* () {
+          yield* AntigravityFailover.AntigravityFailover;
+          yield* Ref.set(readCompleted, true);
+        }).pipe(Effect.provide(readLayer), Effect.forkChild);
+        yield* Deferred.await(readEntered);
+        yield* Fiber.interrupt(readFiber);
+        const readExit = yield* Fiber.await(readFiber);
+        assert.isTrue(Exit.isFailure(readExit) && Cause.hasInterruptsOnly(readExit.cause));
+        assert.isFalse(yield* Ref.get(readCompleted));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "combines SQLite active load, in-flight reservations, seeded monotonic LRU, and side-effect-free inspect mode",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const sql = yield* SqlClient.SqlClient;
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeAntigravityProvider("antigravity", {
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 10 }]),
+          }),
+          makeAntigravityProvider("antigravity_2", {
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 0 }]),
+          }),
+          makeAntigravityProvider("antigravity_3", {
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 0 }]),
+          }),
+          makeAntigravityProvider("antigravity_4", {
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 0 }]),
+          }),
+        ]);
+
+        // Seed SQLite provider sessions so antigravity_2 looks newer than antigravity_3 at startup,
+        // and seed an active run on antigravity_3.
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_provider_sessions (
+            provider_session_id, thread_id, provider, driver, provider_instance_id, status, model, updated_at, payload_json
+          ) VALUES
+            ('sess-2', 'thread-2', 'antigravity', 'antigravity', 'antigravity_2', 'ready', 'gemini-4-neon', '2026-11-21T11:50:00.000Z', '{}'),
+            ('sess-3', 'thread-3', 'antigravity', 'antigravity', 'antigravity_3', 'ready', 'gemini-4-neon', '2026-11-21T10:00:00.000Z', '{}')
+        `;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs (
+            run_id, thread_id, ordinal, provider, provider_instance_id, provider_thread_id, status, requested_at, completed_at, payload_json
+          ) VALUES
+            ('run-3', 'thread-3', 1, 'antigravity', 'antigravity_3', NULL, 'running', '2026-11-21T11:59:00.000Z', NULL, '{}')
+        `;
+
+        let sqlQueries = 0;
+        const countingSql = new Proxy(sql, {
+          apply(target, thisArg, argArray) {
+            sqlQueries += 1;
+            return Reflect.apply(target, thisArg, argArray);
+          },
+        });
+        const initialProviders = yield* Ref.get(providersRef);
+        const failoverLayer = AntigravityFailover.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              makeRegistryLayer(providersRef),
+              ServerSettingsService.layerTest(settingsForProviders(initialProviders)),
+              Layer.succeed(SqlClient.SqlClient, countingSql),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          const selection = {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-4-neon",
+          };
+
+          // Startup ran 1 LRU seed query; healthy preflight executes 0 SQL queries (Option A).
+          const queriesAfterStartup = sqlQueries;
+          assert.equal(queriesAfterStartup, 1);
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+          assert.equal(sqlQueries, queriesAfterStartup);
+
+          // Exhaust current -> antigravity_4 has 0 load & no prior session, so it wins first.
+          yield* Ref.update(providersRef, (providers) =>
+            providers.map((provider) =>
+              provider.instanceId === selection.instanceId
+                ? { ...provider, usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 100 }]) }
+                : provider,
+            ),
+          );
+          const pick1 = yield* failover.preflightSelection({ projectId: PROJECT_ID, selection });
+          assert.equal(pick1?.toInstanceId, ProviderInstanceId.make("antigravity_4"));
+          assert.equal(sqlQueries, queriesAfterStartup + 1);
+
+          // While pick1's reservation is held, antigravity_4 (in-flight load 1) and antigravity_3
+          // (DB load 1) are both busy -> pick2 lands on antigravity_2 (load 0).
+          const pick2 = yield* failover.preflightSelection({ projectId: PROJECT_ID, selection });
+          assert.equal(pick2?.toInstanceId, ProviderInstanceId.make("antigravity_2"));
+
+          yield* pick1?.releaseReservation ?? Effect.void;
+          yield* pick2?.releaseReservation ?? Effect.void;
+          yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run-3'`;
+
+          // All 3 now have load 0; LRU order is antigravity_3 (seeded oldest) < antigravity_4 < antigravity_2.
+          // `inspect: true` must not query active-load SQL, mutate LRU, or create reservations.
+          const queriesBeforeInspect = sqlQueries;
+          const inspect1 = yield* failover.nextFailoverSelection({
+            projectId: PROJECT_ID,
+            selection,
+            triedInstanceIds: new Set(),
+            inspect: true,
+          });
+          const inspect2 = yield* failover.nextFailoverSelection({
+            projectId: PROJECT_ID,
+            selection,
+            triedInstanceIds: new Set(),
+            inspect: true,
+          });
+          assert.equal(sqlQueries, queriesBeforeInspect);
+          assert.equal(inspect1?.toInstanceId, ProviderInstanceId.make("antigravity_2"));
+          assert.equal(inspect2?.toInstanceId, ProviderInstanceId.make("antigravity_2"));
+          assert.isUndefined(inspect1?.releaseReservation);
+
+          // Non-inspect selections at the same TestClock instant rotate monotonically via LRU.
+          const rot1 = yield* failover.nextFailoverSelection({
+            projectId: PROJECT_ID,
+            selection,
+            triedInstanceIds: new Set(),
+          });
+          yield* rot1?.releaseReservation ?? Effect.void;
+          const rot2 = yield* failover.nextFailoverSelection({
+            projectId: PROJECT_ID,
+            selection,
+            triedInstanceIds: new Set(),
+          });
+          yield* rot2?.releaseReservation ?? Effect.void;
+          const rot3 = yield* failover.nextFailoverSelection({
+            projectId: PROJECT_ID,
+            selection,
+            triedInstanceIds: new Set(),
+          });
+          yield* rot3?.releaseReservation ?? Effect.void;
+          assert.deepEqual(
+            [rot1?.toInstanceId, rot2?.toInstanceId, rot3?.toInstanceId],
+            [
+              ProviderInstanceId.make("antigravity_3"),
+              ProviderInstanceId.make("antigravity_4"),
+              ProviderInstanceId.make("antigravity_2"),
+            ],
+          );
+        }).pipe(Effect.provide(failoverLayer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
 });
 
 interface MockTurnOutcome {
@@ -967,8 +1659,9 @@ function makeIntegrationLayer(input: {
   const layerSettings = ServerSettingsService.layerTest(
     settingsForProviders(input.providers, input.settings),
   );
+  const layerDatabase = input.databaseLayer ?? SqlitePersistence.layerMemory;
   const baseFailover = AntigravityFailover.layer.pipe(
-    Layer.provide(Layer.mergeAll(layerProviderRegistry, layerSettings)),
+    Layer.provide(Layer.mergeAll(layerProviderRegistry, layerSettings, layerDatabase)),
   );
   const layerFailover =
     input.wrapFailover === undefined
@@ -977,16 +1670,15 @@ function makeIntegrationLayer(input: {
           AntigravityFailover.AntigravityFailover,
           Effect.map(AntigravityFailover.AntigravityFailover, input.wrapFailover),
         ).pipe(Layer.provide(baseFailover));
-  const layerDatabase = input.databaseLayer ?? SqlitePersistence.layerMemory;
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
     { name: input.name },
     layerAdapters,
     {
       runEffectWorker: true,
+      databaseLayer: layerDatabase,
       ...(input.runContinuationWorker === undefined
         ? {}
         : { runContinuationWorker: input.runContinuationWorker }),
-      ...(input.databaseLayer === undefined ? {} : { databaseLayer: input.databaseLayer }),
       ...(input.wrapProjectionStore === undefined
         ? {}
         : { wrapProjectionStore: input.wrapProjectionStore }),
@@ -4875,8 +5567,8 @@ describe("Antigravity auto-failover integration", () => {
           assert.equal(subagentFinal?.completionDelivery?.state, "delivered");
 
           // Control: pre-commit thread.stop during selectedAntigravityFailoverAttempts still aborts failover.
-          // Advance clock past the 24h max cooldown (FUTURE_RESET) so antigravity and antigravity_2 are selectable again.
-          yield* TestClock.adjust("25 hours");
+          // Advance clock past the 168h max cooldown (FUTURE_RESET) so antigravity and antigravity_2 are selectable again.
+          yield* TestClock.adjust("169 hours");
           yield* orchestrator.dispatch({
             type: "thread.create",
             commandId: CommandId.make("r3-cf07-create-stop"),
@@ -5563,7 +6255,7 @@ describe("Antigravity auto-failover integration", () => {
           );
 
           // Expire runtime cooldown from Scenario 1 before Scenario 2.
-          yield* TestClock.adjust("25 hours");
+          yield* TestClock.adjust("169 hours");
 
           // Scenario 2: same flow with 100% quota on antigravity (5% on antigravity_2) ->
           // immediate preflight failover blocked and pin preserved.
@@ -5789,7 +6481,7 @@ describe("Antigravity auto-failover integration", () => {
             ),
           );
 
-          yield* TestClock.adjust("25 hours");
+          yield* TestClock.adjust("169 hours");
 
           // Scenario 4: manual queued-message.promote-to-steer after pinning with different
           // same-instance model preserves pin.
@@ -5903,7 +6595,7 @@ describe("Antigravity auto-failover integration", () => {
             ),
           );
 
-          yield* TestClock.adjust("25 hours");
+          yield* TestClock.adjust("169 hours");
 
           // Scenario 5 (control): explicit antigravityFailoverPinned: false on queued message
           // still explicitly unpins even when queued on an unpinned thread that is later pinned.
@@ -5989,7 +6681,7 @@ describe("Antigravity auto-failover integration", () => {
           assert.equal(s5Final.thread.providerInstanceId, ProviderInstanceId.make("antigravity_2"));
           assert.equal(s5Final.runs[1]?.status, "completed");
 
-          yield* TestClock.adjust("25 hours");
+          yield* TestClock.adjust("169 hours");
 
           // Scenario 6 (control): cross-instance queued run on unpinned thread does not leak
           // a later pin across Antigravity instances.
@@ -6767,6 +7459,207 @@ describe("Antigravity auto-failover integration", () => {
 
           yield* Deferred.succeed(releaseRun1B, undefined);
           yield* Fiber.join(drainB);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "spreads a parallel delegate_task burst across distinct equal Antigravity accounts without double-counting after commit",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const cwd = yield* checkpointWorkspace("antigravity-parallel-burst");
+        const recordedTurns: Array<{
+          readonly instanceId: ProviderInstanceId;
+          readonly threadId: ThreadId;
+          readonly text: string;
+          readonly model: string;
+        }> = [];
+        const providers = [
+          makeAntigravityProvider("antigravity", {
+            displayName: "AGY-1",
+            usageLimits: makeLimits([
+              { id: "3p-5h", usedPercent: 100 },
+              { id: "gemini-5h", usedPercent: 10 },
+            ]),
+          }),
+          makeAntigravityProvider("antigravity_2", {
+            displayName: "AGY-2",
+            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 0 }]),
+          }),
+          makeAntigravityProvider("antigravity_3", {
+            displayName: "AGY-3",
+            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 0 }]),
+          }),
+          makeAntigravityProvider("antigravity_4", {
+            displayName: "AGY-4",
+            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 0 }]),
+          }),
+        ];
+        const parentThreadId = ThreadId.make("thread:antigravity-parallel-parent");
+        const parentStarted = yield* Deferred.make<void>();
+        const parentRelease = yield* Deferred.make<void>();
+        const childIds = [
+          ProviderInstanceId.make("antigravity_2"),
+          ProviderInstanceId.make("antigravity_3"),
+          ProviderInstanceId.make("antigravity_4"),
+        ] as const;
+        const childStarted = new Map<ProviderInstanceId, Deferred.Deferred<void>>();
+        const childRelease = new Map<ProviderInstanceId, Deferred.Deferred<void>>();
+        const childTurnCounts = new Map<ProviderInstanceId, number>();
+        for (const id of childIds) {
+          childStarted.set(id, yield* Deferred.make<void>());
+          childRelease.set(id, yield* Deferred.make<void>());
+          childTurnCounts.set(id, 0);
+        }
+
+        const layer = makeIntegrationLayer({
+          name: "antigravity-parallel-burst",
+          cwd,
+          providers,
+          settings: {
+            agentRoleModels: {
+              design: {
+                instanceId: ProviderInstanceId.make("antigravity"),
+                model: "claude-opus-5-5",
+              },
+            },
+          },
+          recordedTurns,
+          outcomeFor: (instanceId, turn) => {
+            if (turn.threadId === parentThreadId) {
+              return {
+                behavior: "succeed",
+                assistantText: "Parent done.",
+                pause: { onStarted: parentStarted, release: parentRelease },
+              };
+            }
+            const nextCount = (childTurnCounts.get(instanceId) ?? 0) + 1;
+            childTurnCounts.set(instanceId, nextCount);
+            if (nextCount === 1) {
+              const onStarted = childStarted.get(instanceId);
+              const release = childRelease.get(instanceId);
+              if (onStarted !== undefined && release !== undefined) {
+                return {
+                  behavior: "succeed",
+                  assistantText: `Completed on ${instanceId}`,
+                  pause: { onStarted, release },
+                };
+              }
+            }
+            return { behavior: "succeed", assistantText: `Follow-up on ${instanceId}` };
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("parallel-create-parent"),
+            threadId: parentThreadId,
+            projectId: PROJECT_ID,
+            title: "Parallel burst parent",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("antigravity"),
+              model: "gemini-4-neon",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("parallel-start-parent"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("message:parallel-parent"),
+            text: "Start parallel burst",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* Deferred.await(parentStarted);
+
+          const scope: McpInvocationScope = {
+            environmentId: EnvironmentId.make("environment:antigravity-parallel"),
+            requestNamespace: "provider-session:antigravity-parallel",
+            thread: {
+              threadId: parentThreadId,
+              providerSessionId: "provider-session:antigravity-parallel",
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+
+          const burst = yield* Effect.forEach(
+            [1, 2, 3],
+            (index) =>
+              mcp.delegateTask(scope, {
+                role: "design",
+                task: `Parallel task ${index}`,
+                mode: "async",
+                clientRequestId: `parallel-burst-${index}`,
+              }),
+            { concurrency: "unbounded" },
+          );
+          const assignedInstances = burst.map((entry) => entry.providerInstanceId);
+          assert.equal(new Set(assignedInstances).size, 3);
+          assert.sameMembers(assignedInstances, [...childIds]);
+
+          // Wait until all 3 children are running concurrently in SQLite.
+          yield* Effect.forEach(childIds, (id) => Deferred.await(childStarted.get(id)!), {
+            concurrency: "unbounded",
+          });
+
+          // Complete only antigravity_2 so it returns to 0 active runs while 3 and 4 stay busy.
+          const agy2ChildThreadId = burst.find(
+            (entry) => entry.providerInstanceId === ProviderInstanceId.make("antigravity_2"),
+          )?.childThreadId;
+          assert.isNotNull(agy2ChildThreadId);
+          const waitAgy2Complete = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.threadId === agy2ChildThreadId &&
+                event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.succeed(
+            childRelease.get(ProviderInstanceId.make("antigravity_2"))!,
+            undefined,
+          );
+          yield* Fiber.join(waitAgy2Complete);
+
+          // The 4th delegation must pick idle antigravity_2 (proving earlier reservation did not double-count).
+          const fourth = yield* mcp.delegateTask(scope, {
+            role: "design",
+            task: "Parallel task 4",
+            mode: "async",
+            clientRequestId: "parallel-burst-4",
+          });
+          assert.equal(fourth.providerInstanceId, ProviderInstanceId.make("antigravity_2"));
+
+          yield* Deferred.succeed(
+            childRelease.get(ProviderInstanceId.make("antigravity_3"))!,
+            undefined,
+          );
+          yield* Deferred.succeed(
+            childRelease.get(ProviderInstanceId.make("antigravity_4"))!,
+            undefined,
+          );
+          yield* Deferred.succeed(parentRelease, undefined);
+          yield* worker.drain();
         }).pipe(Effect.provide(layer));
       }),
   );

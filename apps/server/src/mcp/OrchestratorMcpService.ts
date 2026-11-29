@@ -170,6 +170,7 @@ const THREAD_READ_RESULT_MAX_BYTES = 30_000;
 interface ResolvedTarget {
   readonly modelSelection: ModelSelection;
   readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
+  readonly releaseReservation?: Effect.Effect<void>;
 }
 
 type TerminalTaskStatus = Extract<
@@ -1722,6 +1723,7 @@ const make = Effect.gen(function* () {
       ...(options === undefined ? {} : { options }),
     };
     let supportedRuntimeModes = provider.supportedRuntimeModes;
+    let releaseReservation: Effect.Effect<void> | undefined;
     if (
       provider.driver === "antigravity" &&
       input.skipProjectEnablementFilter !== true &&
@@ -1736,11 +1738,13 @@ const make = Effect.gen(function* () {
       if (preflight !== null) {
         resolvedSelection = preflight.modelSelection;
         supportedRuntimeModes = preflight.candidate.supportedRuntimeModes;
+        releaseReservation = preflight.releaseReservation;
       }
     }
     return {
       modelSelection: resolvedSelection,
       supportedRuntimeModes,
+      ...(releaseReservation === undefined ? {} : { releaseReservation }),
     };
   });
 
@@ -2950,6 +2954,7 @@ const make = Effect.gen(function* () {
           }
         }
       }
+      const parentRootNodeId = parentRun.rootNodeId;
       const target = yield* resolveTargetRechecking({
         parent,
         target: roleTarget,
@@ -2958,95 +2963,97 @@ const make = Effect.gen(function* () {
         ...(optionBaseline === undefined ? {} : { optionBaseline }),
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
       });
-      const runtimeMode = yield* resolveRuntimeMode(
-        parent.thread.runtimeMode,
-        input.runtimeMode,
-        target,
-      );
-      const interactionMode = yield* resolveInteractionMode(
-        parent.thread.interactionMode,
-        input.interactionMode,
-      );
-      let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-      if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
-        const project = yield* requireProject(parent.thread.projectId);
-        const base = yield* gitDriver
-          .resolveCommit({
-            cwd: parent.thread.worktreePath ?? project.workspaceRoot,
-            revision: "HEAD",
-          })
-          .pipe(
-            Effect.mapError(() =>
-              failure("invalid_request", "Unable to resolve the parent checkout commit."),
-            ),
-          );
-        // Launch preparation creates the worktree from the project root, so a
-        // parent checkout in another repository (such as a Git folder inside
-        // Scratch) would hand it a commit it cannot find.
-        if (parent.thread.worktreePath !== null) {
-          yield* gitDriver
-            .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+      const result = yield* Effect.gen(function* () {
+        const runtimeMode = yield* resolveRuntimeMode(
+          parent.thread.runtimeMode,
+          input.runtimeMode,
+          target,
+        );
+        const interactionMode = yield* resolveInteractionMode(
+          parent.thread.interactionMode,
+          input.interactionMode,
+        );
+        let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+        if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
+          const project = yield* requireProject(parent.thread.projectId);
+          const base = yield* gitDriver
+            .resolveCommit({
+              cwd: parent.thread.worktreePath ?? project.workspaceRoot,
+              revision: "HEAD",
+            })
             .pipe(
               Effect.mapError(() =>
-                failure(
-                  "invalid_request",
-                  `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
-                ),
+                failure("invalid_request", "Unable to resolve the parent checkout commit."),
               ),
             );
+          // Launch preparation creates the worktree from the project root, so a
+          // parent checkout in another repository (such as a Git folder inside
+          // Scratch) would hand it a commit it cannot find.
+          if (parent.thread.worktreePath !== null) {
+            yield* gitDriver
+              .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+              .pipe(
+                Effect.mapError(() =>
+                  failure(
+                    "invalid_request",
+                    `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                  ),
+                ),
+              );
+          }
+          workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
         }
-        workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
-      }
-      // ThreadManagementService.dispatch is the chokepoint for this command
-      // type's own enablement check, using the same command id and its
-      // receipt-replay exemption, so no separate assert runs here.
-      const result = yield* threadManagement
-        .dispatch({
-          type: "delegated_task.request",
-          createdBy: "agent",
-          creationSource: "mcp",
-          commandId,
-          parentThreadId: scope.thread.threadId,
-          parentRunId: parentRun.id,
-          parentNodeId: parentRun.rootNodeId,
-          task: taskPrompt(
-            input,
-            roleSettings === undefined || input.role === undefined
-              ? undefined
-              : formatAgentRoleInstruction(
-                  input.role,
-                  resolveAgentRoleInstruction({
-                    settings: roleSettings,
-                    projectId: parent.thread.projectId,
-                    role: input.role,
-                  }).text,
-                ),
-          ),
-          ...(input.title === undefined ? {} : { title: input.title }),
-          modelSelection: target.modelSelection,
-          ...(explicitProviderInstanceId ? { antigravityFailoverPinned: true } : {}),
-          runtimeMode,
-          interactionMode,
-          ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-          // Async delegations wake the parent on every child terminal; wait
-          // delegations deliver through the blocking tool call until `awaitTask`
-          // gives up the wait (timeout, cancelled call) and upgrades the wake.
-          completionWake: input.mode === "wait" ? "settled_only" : "always",
-        })
-        .pipe(
-          Effect.provideService(
-            AntigravityFailover.SuppressAntigravityPreflight,
-            explicitProviderInstanceId,
-          ),
-          Effect.mapError((error) =>
-            error._tag === "ThreadManagementProviderInstanceDisabledError"
-              ? threadManagementFailure(error)
-              : failure(
-                  "orchestration_error",
-                  `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                ),
-          ),
-        );
+        // ThreadManagementService.dispatch is the chokepoint for this command
+        // type's own enablement check, using the same command id and its
+        // receipt-replay exemption, so no separate assert runs here.
+        return yield* threadManagement
+          .dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId,
+            parentThreadId: scope.thread.threadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRootNodeId,
+            task: taskPrompt(
+              input,
+              roleSettings === undefined || input.role === undefined
+                ? undefined
+                : formatAgentRoleInstruction(
+                    input.role,
+                    resolveAgentRoleInstruction({
+                      settings: roleSettings,
+                      projectId: parent.thread.projectId,
+                      role: input.role,
+                    }).text,
+                  ),
+            ),
+            ...(input.title === undefined ? {} : { title: input.title }),
+            modelSelection: target.modelSelection,
+            ...(explicitProviderInstanceId ? { antigravityFailoverPinned: true } : {}),
+            runtimeMode,
+            interactionMode,
+            ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+            // Async delegations wake the parent on every child terminal; wait
+            // delegations deliver through the blocking tool call until `awaitTask`
+            // gives up the wait (timeout, cancelled call) and upgrades the wake.
+            completionWake: input.mode === "wait" ? "settled_only" : "always",
+          })
+          .pipe(
+            Effect.provideService(
+              AntigravityFailover.SuppressAntigravityPreflight,
+              explicitProviderInstanceId,
+            ),
+            Effect.mapError((error) =>
+              error._tag === "ThreadManagementProviderInstanceDisabledError"
+                ? threadManagementFailure(error)
+                : failure(
+                    "orchestration_error",
+                    `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                  ),
+            ),
+          );
+      }).pipe(Effect.ensuring(target.releaseReservation ?? Effect.void));
       const taskEvent = result.storedEvents.find(
         (stored) =>
           stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
@@ -3360,129 +3367,133 @@ const make = Effect.gen(function* () {
                 explicitProviderInstanceId,
                 skipProjectEnablementFilter: isRetryOfAcceptedCreation,
               });
-              const runtimeMode = yield* resolveRuntimeMode(
-                parent.thread.runtimeMode,
-                request.runtimeMode,
-                target,
-              );
-              const interactionMode = yield* resolveInteractionMode(
-                parent.thread.interactionMode,
-                request.interactionMode,
-              );
-              yield* assertTargetEnabledForProject(parent, commandId, target);
-              const title = threadTitle({
-                parentTitle: parent.thread.title,
-                prompt: request.prompt,
-                title: request.title,
-                index,
-              });
-              const initialMessage =
-                request.prompt === undefined
-                  ? undefined
-                  : {
-                      senderThreadId: scope.thread.threadId,
-                      messageId: stableMessageId({
-                        scope,
-                        requestKey: key,
-                        index,
-                      }),
-                      text: request.prompt,
-                      attachments: [],
-                    };
-              const created = yield* threadManagement
-                .dispatch({
-                  type: "thread.create",
-                  createdBy: "agent",
-                  creationSource: "mcp",
-                  commandId,
-                  threadId,
-                  projectId: parent.thread.projectId,
-                  title,
-                  modelSelection: target.modelSelection,
-                  ...(explicitProviderInstanceId ? { antigravityFailoverPinned: true } : {}),
-                  runtimeMode,
-                  interactionMode,
-                  branch: parent.thread.branch,
-                  worktreePath: parent.thread.worktreePath,
-                  ...(parent.thread.linkOrigin === undefined
-                    ? {}
-                    : { linkOrigin: parent.thread.linkOrigin }),
-                  ...(initialMessage === undefined ? {} : { initialMessage }),
-                })
-                .pipe(
-                  Effect.provideService(
-                    AntigravityFailover.SuppressAntigravityPreflight,
-                    explicitProviderInstanceId,
-                  ),
-                  Effect.mapError((error) =>
-                    failure(
-                      "orchestration_error",
-                      `Unable to create thread ${index + 1}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
-                  ),
+              const resolvedModelSelection = yield* Effect.gen(function* () {
+                const runtimeMode = yield* resolveRuntimeMode(
+                  parent.thread.runtimeMode,
+                  request.runtimeMode,
+                  target,
                 );
-              // A receipt can appear after target resolution; use the committed thread's selection.
-              const resolvedModelSelection = (yield* threadManagement
-                .getThreadRecords(threadId, [])
-                .pipe(Effect.mapError(threadManagementFailure))).thread.modelSelection;
-              // A replayed creation that carried no prompt has no run yet.
-              if (
-                initialMessage !== undefined &&
-                !created.storedEvents.some(({ event }) => event.type === "run.created")
-              ) {
-                const currentParent = (yield* loadThreadRecords(scope.thread.threadId, [])).thread;
-                const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
-                yield* threadManagement
+                const interactionMode = yield* resolveInteractionMode(
+                  parent.thread.interactionMode,
+                  request.interactionMode,
+                );
+                yield* assertTargetEnabledForProject(parent, commandId, target);
+                const title = threadTitle({
+                  parentTitle: parent.thread.title,
+                  prompt: request.prompt,
+                  title: request.title,
+                  index,
+                });
+                const initialMessage =
+                  request.prompt === undefined
+                    ? undefined
+                    : {
+                        senderThreadId: scope.thread.threadId,
+                        messageId: stableMessageId({
+                          scope,
+                          requestKey: key,
+                          index,
+                        }),
+                        text: request.prompt,
+                        attachments: [],
+                      };
+                const created = yield* threadManagement
                   .dispatch({
-                    ...initialMessage,
-                    type: "message.dispatch",
+                    type: "thread.create",
                     createdBy: "agent",
                     creationSource: "mcp",
-                    commandId: stableCommandId({
-                      scope,
-                      requestKey: key,
-                      operation: "dispatch-thread",
-                      index,
-                    }),
+                    commandId,
                     threadId,
-                    modelSelection: resolvedModelSelection,
+                    projectId: parent.thread.projectId,
+                    title,
+                    modelSelection: target.modelSelection,
                     ...(explicitProviderInstanceId ? { antigravityFailoverPinned: true } : {}),
-                    dispatchMode: { type: "start_immediately" },
+                    runtimeMode,
+                    interactionMode,
+                    branch: parent.thread.branch,
+                    worktreePath: parent.thread.worktreePath,
+                    ...(parent.thread.linkOrigin === undefined
+                      ? {}
+                      : { linkOrigin: parent.thread.linkOrigin }),
+                    ...(initialMessage === undefined ? {} : { initialMessage }),
                   })
                   .pipe(
                     Effect.provideService(
                       AntigravityFailover.SuppressAntigravityPreflight,
                       explicitProviderInstanceId,
                     ),
-                    Effect.provideService(DispatchModeLimit, {
-                      runtimeMode: currentParent.runtimeMode,
-                      interactionMode: currentParent.interactionMode,
-                      refused,
-                    }),
                     Effect.mapError((error) =>
-                      error._tag === "ThreadManagementProviderInstanceDisabledError"
-                        ? threadManagementFailure(error)
-                        : failure(
-                            "orchestration_error",
-                            `Unable to start thread ${index + 1}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                          ),
-                    ),
-                    Effect.catch((error) =>
-                      Effect.flatMap(Ref.get(refused), (refusal) =>
-                        Effect.fail(
-                          refusal === undefined
-                            ? error
-                            : failure(
-                                refusal.mode === "runtime"
-                                  ? "runtime_mode_escalation_denied"
-                                  : "interaction_mode_escalation_denied",
-                                `Thread ${refusal.threadId} now runs in ${refusal.runtimeMode}/${refusal.interactionMode} mode, above this thread's.`,
-                              ),
-                        ),
+                      failure(
+                        "orchestration_error",
+                        `Unable to create thread ${index + 1}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
                       ),
                     ),
                   );
-              }
+                // A receipt can appear after target resolution; use the committed thread's selection.
+                const resolvedModelSelection = (yield* threadManagement
+                  .getThreadRecords(threadId, [])
+                  .pipe(Effect.mapError(threadManagementFailure))).thread.modelSelection;
+                // A replayed creation that carried no prompt has no run yet.
+                if (
+                  initialMessage !== undefined &&
+                  !created.storedEvents.some(({ event }) => event.type === "run.created")
+                ) {
+                  const currentParent = (yield* loadThreadRecords(scope.thread.threadId, []))
+                    .thread;
+                  const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
+                  yield* threadManagement
+                    .dispatch({
+                      ...initialMessage,
+                      type: "message.dispatch",
+                      createdBy: "agent",
+                      creationSource: "mcp",
+                      commandId: stableCommandId({
+                        scope,
+                        requestKey: key,
+                        operation: "dispatch-thread",
+                        index,
+                      }),
+                      threadId,
+                      modelSelection: resolvedModelSelection,
+                      ...(explicitProviderInstanceId ? { antigravityFailoverPinned: true } : {}),
+                      dispatchMode: { type: "start_immediately" },
+                    })
+                    .pipe(
+                      Effect.provideService(
+                        AntigravityFailover.SuppressAntigravityPreflight,
+                        explicitProviderInstanceId,
+                      ),
+                      Effect.provideService(DispatchModeLimit, {
+                        runtimeMode: currentParent.runtimeMode,
+                        interactionMode: currentParent.interactionMode,
+                        refused,
+                      }),
+                      Effect.mapError((error) =>
+                        error._tag === "ThreadManagementProviderInstanceDisabledError"
+                          ? threadManagementFailure(error)
+                          : failure(
+                              "orchestration_error",
+                              `Unable to start thread ${index + 1}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                            ),
+                      ),
+                      Effect.catch((error) =>
+                        Effect.flatMap(Ref.get(refused), (refusal) =>
+                          Effect.fail(
+                            refusal === undefined
+                              ? error
+                              : failure(
+                                  refusal.mode === "runtime"
+                                    ? "runtime_mode_escalation_denied"
+                                    : "interaction_mode_escalation_denied",
+                                  `Thread ${refusal.threadId} now runs in ${refusal.runtimeMode}/${refusal.interactionMode} mode, above this thread's.`,
+                                ),
+                          ),
+                        ),
+                      ),
+                    );
+                }
+                return resolvedModelSelection;
+              }).pipe(Effect.ensuring(target.releaseReservation ?? Effect.void));
               const projection = yield* loadThreadRecords(threadId, ["runs"]);
               const run = projection.runs.at(-1);
               yield* threadManagement

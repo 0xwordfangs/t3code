@@ -10,6 +10,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   type LimitAccount,
+  antigravityModelQuotaBreakdown,
   antigravityModelQuotaFamily,
   antigravityModelUsedPercent,
   antigravityWindowMatchesModel,
@@ -260,6 +261,87 @@ describe("antigravity quota family helpers", () => {
       },
     });
     expect(antigravityModelUsedPercent(probeFailed, now, "gemini-4-neon")).toBeNull();
+  });
+
+  it("computes Antigravity session vs weekly quota breakdown including expired windows", () => {
+    const checkedAt = "2026-09-03T11:00:00.000Z";
+    const pastReset = "2026-09-03T11:30:00.000Z";
+    const futureReset = "2026-09-03T16:00:00.000Z";
+    const agy = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini 5h",
+            usedPercent: 25,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini weekly",
+            usedPercent: 80,
+            resetsAt: futureReset,
+          },
+          {
+            id: "3p-5h",
+            kind: "other",
+            label: "3p 5h",
+            usedPercent: 90,
+            resetsAt: pastReset,
+            windowDurationMins: 5 * 60,
+          },
+          {
+            id: "3p-long",
+            kind: "other",
+            label: "3p long",
+            usedPercent: 45,
+            resetsAt: futureReset,
+            windowDurationMins: 7 * 24 * 60,
+          },
+          {
+            id: "gemini-argon-wtu-weekly",
+            kind: "other",
+            label: "Argon weekly",
+            usedPercent: 60,
+            resetsAt: pastReset,
+          },
+        ],
+      },
+    });
+
+    expect(antigravityModelQuotaBreakdown(agy, now, "gemini-4-neon")).toEqual({
+      sessionUsedPercent: 25,
+      sessionExpiredOnly: false,
+      weeklyUsedPercent: 80,
+      weeklyExpiredOnly: false,
+      allExpired: false,
+    });
+    expect(antigravityModelQuotaBreakdown(agy, now, "claude-opus-5-5")).toEqual({
+      sessionUsedPercent: 0,
+      sessionExpiredOnly: true,
+      weeklyUsedPercent: 45,
+      weeklyExpiredOnly: false,
+      allExpired: false,
+    });
+    expect(antigravityModelQuotaBreakdown(agy, now, "gemini-4-argon")).toEqual({
+      sessionUsedPercent: null,
+      sessionExpiredOnly: false,
+      weeklyUsedPercent: 0,
+      weeklyExpiredOnly: true,
+      allExpired: true,
+    });
+    expect(antigravityModelQuotaBreakdown(agy, now, "gemini-4-carbon")).toBeNull();
+    expect(
+      antigravityModelQuotaBreakdown(
+        provider({ driver: ProviderDriverKind.make("codex") }),
+        now,
+        "gemini-4-neon",
+      ),
+    ).toBeNull();
   });
 });
 

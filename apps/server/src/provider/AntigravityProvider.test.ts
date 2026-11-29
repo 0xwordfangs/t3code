@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
@@ -1688,6 +1689,50 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         expect(fromEvent?.message).not.toContain("secret-bearer-token");
         expect(fromEvent?.usageLimits?.unavailable?.message).not.toContain("SECRET_PLT_TOKEN");
         expect(fromEvent?.usageLimits?.unavailable?.message).not.toContain("secret-bearer-token");
+      }),
+  );
+
+  it.effect(
+    "refreshes stale preserved usageLimits (>= 60s old) when a session starts after token renewal",
+    () =>
+      Effect.gen(function* () {
+        const t0 = Date.parse("2026-10-09T12:00:00.000Z");
+        yield* TestClock.setTime(t0);
+        const initialLimits: ServerProviderUsageLimits = {
+          checkedAt: "2026-10-09T12:00:00.000Z",
+          windows: [
+            { id: "gemini-5h", kind: "session", label: "Gemini · 5-hour", usedPercent: 60 },
+          ],
+        };
+        const refreshedLimits: ServerProviderUsageLimits = {
+          checkedAt: "2026-10-09T12:01:05.000Z",
+          windows: [{ id: "gemini-5h", kind: "session", label: "Gemini · 5-hour", usedPercent: 5 }],
+        };
+        const reads = yield* Ref.make(0);
+        const usage = yield* Ref.make<ServerProviderUsageLimits>(initialLimits);
+        const harness = yield* makeHarness({
+          auth: { type: "oauth-personal", label: "Google account" },
+          probeUsage: Ref.update(reads, (count) => count + 1).pipe(Effect.andThen(Ref.get(usage))),
+        });
+        const firstPublished = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
+        yield* harness.initialize;
+        expect((yield* firstPublished)?.usageLimits).toEqual(initialLimits);
+        expect(yield* Ref.get(reads)).toBe(1);
+
+        // Fresh limits (< 60s) do not trigger a redundant usage probe on session start.
+        yield* TestClock.adjust("30 seconds");
+        yield* Ref.set(usage, refreshedLimits);
+        yield* harness.provider.onSessionStarted(started);
+        expect(yield* Ref.get(reads)).toBe(1);
+
+        // Once preserved limits are >= 60s old, session start triggers a fresh usage probe.
+        yield* TestClock.adjust("35 seconds");
+        const secondPublished = yield* harness.nextPublish(
+          (snapshot) => snapshot.usageLimits?.checkedAt === refreshedLimits.checkedAt,
+        );
+        yield* harness.provider.onSessionStarted(started);
+        expect((yield* secondPublished)?.usageLimits).toEqual(refreshedLimits);
+        expect(yield* Ref.get(reads)).toBe(2);
       }),
   );
 });

@@ -596,7 +596,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     const before = yield* SubscriptionRef.get(metadata);
     const supportsTextGeneration = yield* options.supportsTextGeneration;
     const accountEmail = options.readAccountEmail ? yield* options.readAccountEmail : undefined;
-    const updatedAt = DateTime.formatIso(yield* DateTime.now);
+    const now = yield* DateTime.now;
+    const updatedAt = DateTime.formatIso(now);
+    const updatedAtMs = DateTime.toEpochMillis(now);
     const { aborted, shouldRefreshUsage, switchedAccount, wasUnauthenticated } =
       yield* SubscriptionRef.modify(
         metadata,
@@ -650,6 +652,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           const workspaces = accountChanged ? [] : (draft.workspaceSnapshots ?? []);
           const workspace = cwd ? workspaces.find((entry) => entry.cwd === cwd) : undefined;
           const nextUsageLimits = accountChanged ? undefined : draft.usageLimits;
+          const nextUsageLimitsCheckedAtMs =
+            nextUsageLimits !== undefined ? Date.parse(nextUsageLimits.checkedAt) : Number.NaN;
+          const usageLimitsStale =
+            nextUsageLimits !== undefined &&
+            (!Number.isFinite(nextUsageLimitsCheckedAtMs) ||
+              updatedAtMs - nextUsageLimitsCheckedAtMs >= 60_000);
           return [
             {
               aborted: false,
@@ -657,7 +665,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
                 preserveVerification ||
                 wasUnauthenticated ||
                 !nextUsageLimits ||
-                Boolean(nextUsageLimits.unavailable),
+                Boolean(nextUsageLimits.unavailable) ||
+                usageLimitsStale,
               switchedAccount,
               wasUnauthenticated,
             },

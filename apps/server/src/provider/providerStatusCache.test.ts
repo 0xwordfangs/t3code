@@ -208,4 +208,43 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       fallbackCodex,
     );
   });
+
+  it("hydrates cached usageLimits unless the cached provider is unauthenticated", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const cachedLimits: NonNullable<ServerProvider["usageLimits"]> = {
+      checkedAt: "2026-04-10T12:00:00.000Z",
+      windows: [
+        {
+          id: "gemini-5h",
+          kind: "session",
+          label: "Gemini 5h",
+          usedPercent: 35,
+          resetsAt: "2026-04-10T17:00:00.000Z",
+        },
+      ],
+    };
+    const fallback = makeProvider(antigravity, {
+      status: "warning",
+      auth: { status: "unknown" },
+    });
+    const hydrated = hydrateCachedProvider({
+      cachedProvider: makeProvider(antigravity, {
+        auth: { status: "authenticated", type: "oauth-personal", email: "alice@example.com" },
+        usageLimits: cachedLimits,
+      }),
+      fallbackProvider: fallback,
+    });
+    assert.deepStrictEqual(hydrated.usageLimits, cachedLimits);
+
+    const hydratedSignedOut = hydrateCachedProvider({
+      cachedProvider: makeProvider(antigravity, {
+        status: "warning",
+        auth: { status: "unauthenticated" },
+        usageLimits: cachedLimits,
+      }),
+      fallbackProvider: fallback,
+    });
+    assert.isUndefined(hydratedSignedOut.usageLimits);
+    assert.strictEqual("usageLimits" in hydratedSignedOut, false);
+  });
 });
