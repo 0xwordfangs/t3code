@@ -2,6 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -417,6 +418,221 @@ describe("watchAntigravityPromptOutcome", () => {
           assert.notEqual(outcome?.failure.class, "permission_error");
           assert.isUndefined(outcome?.failure.verificationUrl);
         }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "parses Antigravity 1.5.16 JSON quota reset fields and Resets in fallback with strict priority",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        const sessionId = "b2c3d4e5-1111-4222-8333-444455556666";
+        let nextIndex = 0;
+        const appendSteps = (steps: ReadonlyArray<readonly [number, Uint8Array]>) => {
+          const database = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+            );
+            const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?)");
+            for (const [type, payload] of steps) insert.run(nextIndex++, type, payload);
+          } finally {
+            database.close();
+          }
+        };
+        const turn = (payload: Uint8Array) =>
+          Effect.gen(function* () {
+            const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            appendSteps([
+              [USER_INPUT, Buffer.from("check")],
+              [ERROR_MESSAGE, payload],
+            ]);
+            return yield* check({ stopReason: "end_turn" });
+          });
+
+        const makeJsonQuota = (overrides?: {
+          readonly timestamp?: string;
+          readonly resetDelay?: string;
+          readonly retryDelay?: string;
+          readonly message?: string;
+        }) =>
+          JSON.stringify(
+            {
+              error: {
+                code: 429,
+                message:
+                  overrides?.message ??
+                  "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 10s.",
+                status: "RESOURCE_EXHAUSTED",
+                details: [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    reason: "QUOTA_EXHAUSTED",
+                    domain: "cloudcode-pa.googleapis.com",
+                    metadata: {
+                      model: "claude-opus-5-5",
+                      ...(overrides?.resetDelay === undefined
+                        ? {}
+                        : { quotaResetDelay: overrides.resetDelay }),
+                      ...(overrides?.timestamp === undefined
+                        ? {}
+                        : { quotaResetTimeStamp: overrides.timestamp }),
+                    },
+                  },
+                  ...(overrides?.retryDelay === undefined
+                    ? []
+                    : [
+                        {
+                          "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                          retryDelay: overrides.retryDelay,
+                        },
+                      ]),
+                ],
+              },
+            },
+            null,
+            2,
+          );
+
+        // 1. Valid JSON quotaResetTimeStamp outranks quotaResetDelay, retryDelay, and "Resets in".
+        const timestampOutcome = yield* turn(
+          errorPayload(
+            `RESOURCE_EXHAUSTED (code 429): upstream error:\n${makeJsonQuota({
+              timestamp: "2026-11-29T06:21:19Z",
+              resetDelay: "59m47.915763347s",
+              retryDelay: "3587.915763347s",
+            })}`,
+          ),
+        );
+        assert.deepEqual(
+          timestampOutcome,
+          reusable({
+            class: "usage_limit",
+            message: "You have reached your Antigravity quota for this period.",
+            code: "QUOTA_EXHAUSTED",
+            retryable: true,
+            resetAt: "2026-11-29T06:21:19.000Z",
+          }),
+        );
+
+        // 2. Malformed JSON quotaResetTimeStamp falls back to JSON quotaResetDelay (outranking retryDelay and "Resets in").
+        const delayFallbackOutcome = yield* turn(
+          errorPayload(
+            `RESOURCE_EXHAUSTED (code 429): upstream error:\n${makeJsonQuota({
+              timestamp: "soon",
+              resetDelay: "59m47.915763347s",
+              retryDelay: "120s",
+            })}`,
+          ),
+        );
+        assert.equal(delayFallbackOutcome?.failure.class, "usage_limit");
+        assert.equal(delayFallbackOutcome?.failure.resetAt, "1970-01-01T00:59:47.915Z");
+
+        // 3. JSON retryDelay fallback when both quotaResetTimeStamp and quotaResetDelay are absent.
+        const retryFallbackOutcome = yield* turn(
+          errorPayload(
+            `RESOURCE_EXHAUSTED (code 429): upstream error:\n${makeJsonQuota({
+              retryDelay: "3587.915763347s",
+            })}`,
+          ),
+        );
+        assert.equal(retryFallbackOutcome?.failure.class, "usage_limit");
+        assert.equal(retryFallbackOutcome?.failure.resetAt, "1970-01-01T00:59:47.915Z");
+
+        // 4. Human-readable "Resets in <duration>." fallback when structured fields are absent.
+        const resetsInShort = yield* turn(
+          errorPayload(
+            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59m47s.",
+          ),
+        );
+        assert.equal(resetsInShort?.failure.class, "usage_limit");
+        assert.equal(resetsInShort?.failure.resetAt, "1970-01-01T00:59:47.000Z");
+
+        const resetsInLong = yield* turn(
+          errorPayload("Individual quota reached. Resets in 135h14m37s."),
+        );
+        assert.equal(resetsInLong?.failure.class, "usage_limit");
+        assert.equal(resetsInLong?.failure.resetAt, "1970-01-06T15:14:37.000Z");
+
+        // 5. JSON "reason": "QUOTA_EXHAUSTED" alone classifies as usage_limit, while NON_QUOTA_PERMANENT still wins.
+        const jsonReasonOnly = yield* turn(
+          errorPayload(JSON.stringify({ details: [{ reason: "QUOTA_EXHAUSTED" }] }, null, 2)),
+        );
+        assert.equal(jsonReasonOnly?.failure.class, "usage_limit");
+        assert.equal(jsonReasonOnly?.failure.code, "QUOTA_EXHAUSTED");
+
+        const permanentWithJsonQuota = yield* turn(
+          errorPayload(
+            `PERMISSION_DENIED (code 403): ${JSON.stringify({
+              reason: "QUOTA_EXHAUSTED",
+              quotaResetTimeStamp: "2026-11-29T06:21:19Z",
+            })}`,
+          ),
+        );
+        assert.equal(permanentWithJsonQuota?.failure.class, "provider_error");
+        assert.isUndefined(permanentWithJsonQuota?.failure.resetAt);
+
+        // 6. Conflicting non-429 API error envelopes with echoed JSON QUOTA_EXHAUSTED stay provider_error with no resetAt.
+        const conflicting400QuotaEcho = yield* turn(
+          errorPayload(
+            'Error 400, Message: Invalid argument near {"reason": "QUOTA_EXHAUSTED", "quotaResetTimeStamp": "2026-11-29T06:21:19Z"}, Status: INVALID_ARGUMENT',
+          ),
+        );
+        assert.equal(conflicting400QuotaEcho?.failure.class, "provider_error");
+        assert.equal(conflicting400QuotaEcho?.failure.code, "INVALID_ARGUMENT");
+        assert.equal(conflicting400QuotaEcho?.failure.retryable, false);
+        assert.isUndefined(conflicting400QuotaEcho?.failure.resetAt);
+
+        const conflicting500QuotaEcho = yield* turn(
+          errorPayload(
+            'Error 500, Message: Internal failure {"reason": "QUOTA_EXHAUSTED", "status": "RESOURCE_EXHAUSTED"}, Status: INTERNAL',
+          ),
+        );
+        assert.equal(conflicting500QuotaEcho?.failure.class, "provider_error");
+        assert.equal(conflicting500QuotaEcho?.failure.code, "INTERNAL");
+        assert.equal(conflicting500QuotaEcho?.failure.retryable, true);
+        assert.isUndefined(conflicting500QuotaEcho?.failure.resetAt);
+
+        // 7. Antigravity 1.5.16+ non-429 envelopes, >4096-char messages, and inner Status: RESOURCE_EXHAUSTED echoes stay provider_error.
+        const conflicting1516BadRequest = yield* turn(
+          errorPayload(
+            'INVALID_ARGUMENT (code 400): upstream error:\n{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"echoed {\\"reason\\": \\"QUOTA_EXHAUSTED\\", \\"quotaResetTimeStamp\\": \\"2026-11-29T06:21:19Z\\"}"}}',
+          ),
+        );
+        assert.equal(conflicting1516BadRequest?.failure.class, "provider_error");
+        assert.isUndefined(conflicting1516BadRequest?.failure.resetAt);
+
+        const conflictingLong400 = yield* turn(
+          errorPayload(
+            `Error 400, Message: ${"x".repeat(4_500)} {"reason": "QUOTA_EXHAUSTED", "quotaResetTimeStamp": "2026-11-29T06:21:19Z"}, Status: INVALID_ARGUMENT`,
+          ),
+        );
+        assert.equal(conflictingLong400?.failure.class, "provider_error");
+        assert.isUndefined(conflictingLong400?.failure.resetAt);
+
+        const conflictingInnerStatus400 = yield* turn(
+          errorPayload(
+            'Error 400, Message: echoed , Status: RESOURCE_EXHAUSTED near {"reason": "QUOTA_EXHAUSTED", "quotaResetTimeStamp": "2026-11-29T06:21:19Z"}, Status: INVALID_ARGUMENT',
+          ),
+        );
+        assert.equal(conflictingInnerStatus400?.failure.class, "provider_error");
+        assert.equal(conflictingInnerStatus400?.failure.code, "INVALID_ARGUMENT");
+        assert.equal(conflictingInnerStatus400?.failure.retryable, false);
+        assert.isUndefined(conflictingInnerStatus400?.failure.resetAt);
+
+        // Genuine 429 quoting another HTTP code in Message still classifies as usage_limit.
+        const genuine429WithInner502 = yield* turn(
+          errorPayload(
+            "Error 429, Message: upstream returned HTTP 502 before quota exhausted, Status: RESOURCE_EXHAUSTED, Details: [map[quotaResetDelay:60s]]",
+          ),
+        );
+        assert.equal(genuine429WithInner502?.failure.class, "usage_limit");
+        assert.equal(genuine429WithInner502?.failure.code, "RESOURCE_EXHAUSTED");
+        assert.equal(genuine429WithInner502?.failure.resetAt, "1970-01-01T00:01:00.000Z");
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
@@ -958,5 +1174,285 @@ describe("classifyAntigravityPromptFailure", () => {
     );
     assert.equal(longMessageWithQuotaData.class, "usage_limit");
     assert.equal(longMessageWithQuotaData.retryable, true);
+  });
+
+  it("extracts JSON reset timestamps, delays, and Resets in fallback from ACP errors with strict priority", () => {
+    const fixedNow = DateTime.makeUnsafe("2026-11-29T05:00:00.000Z");
+
+    // 1. Structured JSON data: valid quotaResetTimeStamp wins over quotaResetDelay, retryDelay, and Resets in.
+    const withTimestamp = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage:
+          "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 10s.",
+        data: {
+          error: {
+            code: 429,
+            status: "RESOURCE_EXHAUSTED",
+            details: [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                reason: "QUOTA_EXHAUSTED",
+                metadata: {
+                  quotaResetTimeStamp: "2026-11-29T06:21:19Z",
+                  quotaResetDelay: "59m47.915763347s",
+                },
+              },
+              {
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                retryDelay: "3587.915763347s",
+              },
+            ],
+          },
+        },
+      }),
+      fixedNow,
+    );
+    assert.equal(withTimestamp.class, "usage_limit");
+    assert.equal(withTimestamp.retryable, true);
+    assert.equal(withTimestamp.resetAt, "2026-11-29T06:21:19.000Z");
+
+    // 2. Escaped JSON string nested inside cause.data also parses quotaResetTimeStamp.
+    const nestedPrettyJson = JSON.stringify(
+      {
+        error: {
+          details: [
+            {
+              reason: "QUOTA_EXHAUSTED",
+              metadata: {
+                quotaResetTimeStamp: "2026-11-29T06:21:19Z",
+                quotaResetDelay: "59m47.915763347s",
+              },
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    );
+    const fromEscapedJson = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: "Quota exhausted",
+        data: { upstream: nestedPrettyJson },
+      }),
+      fixedNow,
+    );
+    assert.equal(fromEscapedJson.class, "usage_limit");
+    assert.equal(fromEscapedJson.resetAt, "2026-11-29T06:21:19.000Z");
+
+    // 3. Malformed JSON quotaResetTimeStamp falls back to JSON quotaResetDelay (outranking retryDelay and Resets in).
+    const delayFallback = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: "Individual quota reached. Resets in 10s.",
+        data: {
+          details: [
+            {
+              reason: "QUOTA_EXHAUSTED",
+              metadata: {
+                quotaResetTimeStamp: "soon",
+                quotaResetDelay: "59m47.915763347s",
+              },
+            },
+            { retryDelay: "120s" },
+          ],
+        },
+      }),
+      fixedNow,
+    );
+    assert.equal(delayFallback.class, "usage_limit");
+    assert.equal(delayFallback.resetAt, "2026-11-29T05:59:47.915Z");
+
+    // 4. JSON retryDelay fallback when quotaResetTimeStamp and quotaResetDelay are absent (or oversized), outranking Resets in.
+    const retryFallback = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: "Individual quota reached. Resets in 10s.",
+        data: {
+          details: [
+            { reason: "QUOTA_EXHAUSTED", metadata: { quotaResetDelay: "99999999999999999h" } },
+            { retryDelay: "3587.915763347s" },
+          ],
+        },
+      }),
+      fixedNow,
+    );
+    assert.equal(retryFallback.class, "usage_limit");
+    assert.equal(retryFallback.resetAt, "2026-11-29T05:59:47.915Z");
+
+    // 5. Human-readable "Resets in <duration>." fallback when structured fields are absent.
+    const resetsInMinutes = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage:
+          "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59m47s.",
+      }),
+      fixedNow,
+    );
+    assert.equal(resetsInMinutes.class, "usage_limit");
+    assert.equal(resetsInMinutes.resetAt, "2026-11-29T05:59:47.000Z");
+
+    const resetsInHours = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: "Individual quota reached. Resets in 135h14m37s.",
+      }),
+      fixedNow,
+    );
+    assert.equal(resetsInHours.class, "usage_limit");
+    assert.equal(resetsInHours.resetAt, "2026-12-04T20:14:37.000Z");
+
+    // 6. NON_QUOTA_PERMANENT still takes precedence over JSON "reason": "QUOTA_EXHAUSTED".
+    const permanentBlock = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: "UNAUTHENTICATED",
+        data: { reason: "QUOTA_EXHAUSTED", quotaResetTimeStamp: "2026-11-29T06:21:19Z" },
+      }),
+      fixedNow,
+    );
+    assert.equal(permanentBlock.class, "provider_error");
+    assert.equal(permanentBlock.retryable, false);
+    assert.isUndefined(permanentBlock.resetAt);
+
+    // 7. Conflicting non-429 API error envelopes and JSON-RPC -32602 never promote echoed quota text to usage_limit.
+    const conflicting400 = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage:
+          'Error 400, Message: Invalid argument near {"reason": "QUOTA_EXHAUSTED", "quotaResetTimeStamp": "2026-11-29T06:21:19Z"}, Status: INVALID_ARGUMENT',
+      }),
+      fixedNow,
+    );
+    assert.equal(conflicting400.class, "provider_error");
+    assert.equal(conflicting400.code, "INVALID_ARGUMENT");
+    assert.isUndefined(conflicting400.resetAt);
+
+    const conflicting500 = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage:
+          'Error 500, Message: Internal failure {"reason": "QUOTA_EXHAUSTED", "status": "RESOURCE_EXHAUSTED"}, Status: INTERNAL',
+      }),
+      fixedNow,
+    );
+    assert.equal(conflicting500.class, "provider_error");
+    assert.equal(conflicting500.code, "INTERNAL");
+    assert.isUndefined(conflicting500.resetAt);
+
+    const invalidParamsQuotaEcho = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32602,
+        errorMessage: "Invalid params",
+        data: { detail: '{"reason": "QUOTA_EXHAUSTED"}' },
+      }),
+      fixedNow,
+    );
+    assert.equal(invalidParamsQuotaEcho.class, "provider_error");
+    assert.equal(invalidParamsQuotaEcho.code, "-32602");
+    assert.isUndefined(invalidParamsQuotaEcho.resetAt);
+
+    const conflicting1516Envelope = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage:
+          'INVALID_ARGUMENT (code 400): upstream error:\n{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"{\\"reason\\":\\"QUOTA_EXHAUSTED\\",\\"quotaResetTimeStamp\\":\\"2026-11-29T06:21:19Z\\"}"}}',
+      }),
+      fixedNow,
+    );
+    assert.equal(conflicting1516Envelope.class, "provider_error");
+    assert.isUndefined(conflicting1516Envelope.resetAt);
+
+    const conflicting1516Internal = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: "INTERNAL (code 500): upstream error",
+        data: { detail: "Individual quota reached. Resets in 59m47s." },
+      }),
+      fixedNow,
+    );
+    assert.equal(conflicting1516Internal.class, "provider_error");
+    assert.isUndefined(conflicting1516Internal.resetAt);
+
+    const conflictingLong400 = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: `Error 400, Message: ${"y".repeat(4_500)} {"reason": "QUOTA_EXHAUSTED"}, Status: INVALID_ARGUMENT`,
+      }),
+      fixedNow,
+    );
+    assert.equal(conflictingLong400.class, "provider_error");
+    assert.equal(conflictingLong400.code, "-32603");
+    assert.isUndefined(conflictingLong400.resetAt);
+
+    const conflictingInnerStatus400 = classifyAntigravityPromptFailure(
+      new EffectAcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage:
+          'Error 400, Message: echoed , Status: RESOURCE_EXHAUSTED and {"reason": "QUOTA_EXHAUSTED"}, Status: INVALID_ARGUMENT',
+      }),
+      fixedNow,
+    );
+    assert.equal(conflictingInnerStatus400.class, "provider_error");
+    assert.equal(conflictingInnerStatus400.code, "INVALID_ARGUMENT");
+    assert.isUndefined(conflictingInnerStatus400.resetAt);
+  });
+
+  it("drops malformed or oversized JSON/human reset values and resists adversarial ReDoS payloads", () => {
+    const fixedNow = DateTime.makeUnsafe("2026-11-29T05:00:00.000Z");
+
+    const invalidCases: ReadonlyArray<{ readonly message: string; readonly data?: unknown }> = [
+      { message: "Quota exhausted", data: { quotaResetTimeStamp: "" } },
+      { message: "Quota exhausted", data: { quotaResetTimeStamp: "not-a-timestamp" } },
+      { message: "Quota exhausted", data: { quotaResetDelay: "0s" } },
+      { message: "Quota exhausted", data: { quotaResetDelay: "-5s" } },
+      { message: "Quota exhausted", data: { quotaResetDelay: "59m47seconds" } },
+      { message: "Quota exhausted", data: { quotaResetDelay: "99999999999999999h" } },
+      { message: "Quota exhausted", data: { quotaResetDelay: `${"9".repeat(25)}h` } },
+      { message: "Quota exhausted", data: { retryDelay: "0s" } },
+      { message: "Quota exhausted", data: { retryDelay: "-10s" } },
+      { message: "Quota exhausted", data: { retryDelay: "99999999999999999h" } },
+      { message: "Individual quota reached. Resets in 0s." },
+      { message: "Individual quota reached. Resets in 59m47seconds." },
+      { message: "Individual quota reached. Resets in 59m47s.5" },
+      { message: "Individual quota reached. Resets in 99999999999999999h." },
+    ];
+    for (const testCase of invalidCases) {
+      const classified = classifyAntigravityPromptFailure(
+        new EffectAcpErrors.AcpRequestError({
+          code: -32603,
+          errorMessage: testCase.message,
+          ...(testCase.data === undefined ? {} : { data: testCase.data }),
+        }),
+        fixedNow,
+      );
+      assert.equal(classified.class, "usage_limit", testCase.message);
+      assert.isUndefined(classified.resetAt, JSON.stringify(testCase));
+    }
+
+    // Adversarial long-string inputs must execute linearly without catastrophic backtracking.
+    const spaces32k = " ".repeat(32_000);
+    const adversarialPayloads = [
+      `Quota exhausted "quotaResetTimeStamp"${spaces32k}:${spaces32k}"2026-11-29T06:21:19Z"`,
+      `Quota exhausted "quotaResetDelay"${spaces32k}:${spaces32k}"59m47s"`,
+      `Quota exhausted "retryDelay"${spaces32k}:${spaces32k}"42s"`,
+      `Quota exhausted "reason"${spaces32k}:${spaces32k}"QUOTA_EXHAUSTED"`,
+      `Quota exhausted "quotaResetDelay": "${"1".repeat(32_000)}x"`,
+      `Individual quota reached. Resets${spaces32k}in 59m47s.`,
+      `Individual quota reached. Resets in ${"1s".repeat(16_000)}x`,
+      `Quota exhausted quotaResetTimeStamp:${"a".repeat(32_000)}`,
+    ];
+    for (const payload of adversarialPayloads) {
+      const classified = classifyAntigravityPromptFailure(
+        new EffectAcpErrors.AcpRequestError({
+          code: -32603,
+          errorMessage: payload,
+        }),
+        fixedNow,
+      );
+      assert.equal(classified.class, "usage_limit");
+      assert.isUndefined(classified.resetAt);
+    }
   });
 });

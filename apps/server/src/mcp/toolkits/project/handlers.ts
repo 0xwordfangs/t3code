@@ -34,6 +34,10 @@ import {
 } from "@t3tools/shared/projectSettings";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveRuntimeMode } from "../../delegatedTaskModes.ts";
+import {
+  isProviderInstanceEnabledForProject,
+  resolveMcpModelSelection,
+} from "../../modelSelectionInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
@@ -252,23 +256,60 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               );
         if (project !== undefined && input.workspaceStrategy?.type === "existing_worktree")
           yield* assertProjectWorktree(project.workspaceRoot, input.workspaceStrategy.worktreePath);
-        if (!replaying && input.modelSelection !== undefined) {
-          const { instanceId, model } = input.modelSelection;
-          const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
-          const provider = providers.find((candidate) => candidate.instanceId === instanceId);
-          if (provider !== undefined)
-            yield* OrchestrationMcp.requireAdvertisedModel(provider, model);
-        }
-        const projectSettings =
+        const serverSettings =
           replaying || project === undefined
             ? undefined
             : yield* ServerSettings.ServerSettingsService.pipe(
                 Effect.flatMap((settings) => settings.getSettings),
                 Effect.mapError(unavailable),
-                Effect.map(
-                  (settings) => resolveProjectSettings(settings, projectId, project).settings,
-                ),
               );
+        const projectSettings =
+          serverSettings === undefined || project === undefined
+            ? undefined
+            : resolveProjectSettings(serverSettings, projectId, project).settings;
+        const providers = replaying
+          ? undefined
+          : yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+        // A caller outside a thread has nothing to inherit, so it starts with the
+        // project's effective defaults, as the composer does. Its mode stays
+        // within the ceiling it was approved with.
+        const projectDefaults = caller === undefined ? projectSettings : undefined;
+        const defaultSelection =
+          !replaying && projectDefaults !== undefined
+            ? (resolveNewThreadModelSelection({
+                defaultSelection: projectDefaults.defaultModelSelection,
+                fallbackSelection: projectDefaults.fallbackModelSelection,
+                providers: providers!,
+                settings: projectDefaults,
+                projectId,
+                now: DateTime.toEpochMillis(yield* DateTime.now),
+              }).selection ?? undefined)
+            : undefined;
+        const resolvedInputSelection =
+          !replaying && input.modelSelection !== undefined
+            ? yield* resolveMcpModelSelection({
+                selection: input.modelSelection,
+                providers: providers!,
+                inheritedInstanceId:
+                  caller?.modelSelection.instanceId ?? defaultSelection?.instanceId,
+                preferredInstanceId:
+                  caller?.modelSelection.instanceId ?? defaultSelection?.instanceId,
+                ...(serverSettings === undefined
+                  ? {}
+                  : {
+                      isEnabledForProject: (instanceId) =>
+                        isProviderInstanceEnabledForProject(serverSettings, projectId, instanceId),
+                    }),
+                missingProviderMessage:
+                  "Pass modelSelection.provider or modelSelection.instanceId: the project has no default model. orchestrator_capabilities lists providers and models.",
+              })
+            : undefined;
+        if (resolvedInputSelection?.provider !== undefined) {
+          yield* OrchestrationMcp.requireAdvertisedModel(
+            resolvedInputSelection.provider,
+            resolvedInputSelection.modelSelection.model,
+          );
+        }
         // An outside caller that names no workspace follows the new-threads-in-a-worktree
         // default, as the composer does.
         const requestedStrategy =
@@ -305,33 +346,18 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 }),
             ),
           );
-        // A caller outside a thread has nothing to inherit, so it starts with the
-        // project's effective defaults, as the composer does. Its mode stays
-        // within the ceiling it was approved with.
-        const projectDefaults = caller === undefined ? projectSettings : undefined;
-        const modelSelection =
-          input.modelSelection ??
-          launchedModel ??
-          caller?.modelSelection ??
-          (projectDefaults
-            ? resolveNewThreadModelSelection({
-                defaultSelection: projectDefaults.defaultModelSelection,
-                fallbackSelection: projectDefaults.fallbackModelSelection,
-                providers: yield* ProviderRegistry.ProviderRegistry.pipe(
-                  Effect.flatMap((registry) => registry.getProviders),
-                ),
-                settings: projectDefaults,
-                projectId,
-                now: DateTime.toEpochMillis(yield* DateTime.now),
-              }).selection
-            : null) ??
-          undefined;
+        const modelSelection = replaying
+          ? launchedModel
+          : (resolvedInputSelection?.modelSelection ?? caller?.modelSelection ?? defaultSelection);
         if (modelSelection === undefined)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message:
               "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
           });
+        const explicitInstanceId = replaying
+          ? launched?.antigravityFailoverPinned === true
+          : (resolvedInputSelection?.explicitInstanceId ?? false);
         let startedRuntimeMode =
           projectDefaults !== undefined && input.runtimeMode === undefined
             ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
@@ -339,10 +365,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               )
             : runtimeMode;
         if (!replaying) {
-          const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
           startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
             modelSelection,
-            supportedRuntimeModes: providers.find(
+            supportedRuntimeModes: providers!.find(
               (provider) => provider.instanceId === modelSelection.instanceId,
             )?.supportedRuntimeModes,
           });
@@ -353,7 +378,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           projectId,
           title: input.title,
           modelSelection,
-          ...(input.modelSelection === undefined ? {} : { antigravityFailoverPinned: true }),
+          ...(explicitInstanceId ? { antigravityFailoverPinned: true } : {}),
           runtimeMode: startedRuntimeMode,
           interactionMode,
           workspaceStrategy: strategy ?? { type: "root" },
@@ -375,7 +400,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         }).pipe(
           Effect.provideService(
             AntigravityFailover.SuppressAntigravityPreflight,
-            input.modelSelection !== undefined,
+            explicitInstanceId,
           ),
           Effect.mapError((error) => {
             if (error._tag === "AttachmentClaimError") {

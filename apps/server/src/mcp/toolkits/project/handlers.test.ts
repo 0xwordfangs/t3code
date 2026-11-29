@@ -57,6 +57,7 @@ const clientLaunchHarness = (input: {
   readonly providers?: readonly ServerProvider[];
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
+  readonly projectProviderOverrides?: Record<string, { readonly enabled: boolean }>;
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
   readonly suppressedPreflight?: Array<boolean>;
   readonly workspaceRoot?: string;
@@ -89,12 +90,19 @@ const clientLaunchHarness = (input: {
       ...(input.defaultThreadEnvMode === undefined
         ? {}
         : { defaultThreadEnvMode: input.defaultThreadEnvMode }),
-      ...(input.overrideModel === undefined
+      ...(input.overrideModel === undefined && input.projectProviderOverrides === undefined
         ? {}
         : {
-            projectSettingsFolded: true,
+            ...(input.overrideModel === undefined ? {} : { projectSettingsFolded: true }),
             projectSettingsOverrides: {
-              [projectId]: { defaultModelSelection: input.overrideModel },
+              [projectId]: {
+                ...(input.overrideModel === undefined
+                  ? {}
+                  : { defaultModelSelection: input.overrideModel }),
+                ...(input.projectProviderOverrides === undefined
+                  ? {}
+                  : { providerInstances: input.projectProviderOverrides }),
+              },
             },
           }),
     }),
@@ -122,6 +130,9 @@ const clientLaunchHarness = (input: {
                 id: launch.threadId,
                 projectId: launch.projectId,
                 modelSelection: launch.modelSelection,
+                ...(launch.antigravityFailoverPinned === undefined
+                  ? {}
+                  : { antigravityFailoverPinned: launch.antigravityFailoverPinned }),
                 deletedAt: null,
               } as unknown as OrchestrationV2ThreadShell),
         );
@@ -906,19 +917,44 @@ it.effect("a client launches with the fallback for an exhausted default", () =>
 );
 
 it.effect(
-  "suppresses Antigravity pre-flight failover only when t3_thread_launch explicitly passes modelSelection",
+  "pins Antigravity failover only when t3_thread_launch explicitly passes modelSelection.instanceId",
   () =>
     Effect.gen(function* () {
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
       const suppressedPreflight: Array<boolean> = [];
-      const pinnedModel: ModelSelection = {
-        instanceId: ProviderInstanceId.make("antigravity"),
-        model: "gemini-4-neon",
-      };
+      const makeProvider = (
+        instanceId: string,
+        driver: string,
+        models: ReadonlyArray<string>,
+        enabled = true,
+      ): ServerProvider => ({
+        instanceId: ProviderInstanceId.make(instanceId),
+        driver: ProviderDriverKind.make(driver),
+        enabled,
+        installed: true,
+        status: enabled ? "ready" : "disabled",
+        version: null,
+        auth: { status: "authenticated" },
+        checkedAt: "2026-01-01T00:00:00Z",
+        models: models.map((slug) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: null,
+        })),
+        slashCommands: [],
+        skills: [],
+      });
+      const providers: Array<ServerProvider> = [
+        makeProvider("claudeAgent", "claudeAgent", ["claude-opus", "claude-sonnet"]),
+        makeProvider("antigravity", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
+        makeProvider("antigravity_2", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
+      ];
       const { projectId, dependencies } = clientLaunchHarness({
         runtimeModeCeiling: "full-access",
         launched,
         suppressedPreflight,
+        providers,
       });
       const toolkit = yield* ProjectToolkit.pipe(
         Effect.provide(
@@ -927,25 +963,302 @@ it.effect(
           ),
         ),
       );
-      yield* toolkit
+      const launch = (
+        title: string,
+        modelSelection?: {
+          readonly instanceId?: string;
+          readonly provider?: string;
+          readonly model: string;
+        },
+        clientRequestId?: string,
+      ) =>
+        toolkit
+          .handle("t3_thread_launch", {
+            projectId,
+            title,
+            ...(modelSelection === undefined ? {} : { modelSelection }),
+            ...(clientRequestId === undefined ? {} : { clientRequestId }),
+            message: "hi",
+          })
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+
+      yield* launch("Explicit default instanceId", {
+        instanceId: "antigravity",
+        model: "gemini-4-neon",
+      });
+      yield* launch("Explicit instanceId", {
+        instanceId: "antigravity_2",
+        model: "gemini-4-neon",
+      });
+      yield* launch("Provider only", {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+      });
+      // Legacy non-default instance alias passed in `provider` stays pinned and replays pinned.
+      yield* launch(
+        "Legacy non-default provider alias",
+        {
+          provider: "antigravity_2",
+          model: "gemini-4-neon",
+        },
+        "legacy-pin-replay",
+      );
+      yield* launch(
+        "Legacy non-default provider alias",
+        {
+          provider: "antigravity_2",
+          model: "gemini-4-neon",
+        },
+        "legacy-pin-replay",
+      );
+      yield* launch("Model only", {
+        model: "claude-sonnet",
+      });
+      // Model-only from a claudeAgent project default unambiguously resolves to antigravity (unpinned).
+      yield* launch("Model only cross-driver", {
+        model: "gemini-4-neon",
+      });
+      yield* launch("Defaulted");
+
+      expect(launched.map((entry) => entry.modelSelection)).toEqual([
+        { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" },
+        { instanceId: ProviderInstanceId.make("antigravity_2"), model: "gemini-4-neon" },
+        { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" },
+        { instanceId: ProviderInstanceId.make("antigravity_2"), model: "gemini-4-neon" },
+        { instanceId: ProviderInstanceId.make("antigravity_2"), model: "gemini-4-neon" },
+        { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-sonnet" },
+        { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" },
+        { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus" },
+      ]);
+      expect(launched.map((entry) => entry.antigravityFailoverPinned)).toEqual([
+        true,
+        true,
+        undefined,
+        true,
+        true,
+        undefined,
+        undefined,
+        undefined,
+      ]);
+      expect(suppressedPreflight).toEqual([true, true, false, true, true, false, false, false]);
+    }),
+);
+
+it.effect(
+  "model-only t3_thread_launch skips project-disabled inherited instance and respects exhausted-default fallback",
+  () =>
+    Effect.gen(function* () {
+      const makeProvider = (
+        instanceId: string,
+        driver: string,
+        models: ReadonlyArray<string>,
+        extra?: Partial<ServerProvider>,
+      ): ServerProvider => ({
+        instanceId: ProviderInstanceId.make(instanceId),
+        driver: ProviderDriverKind.make(driver),
+        enabled: true,
+        installed: true,
+        status: "ready",
+        version: null,
+        auth: { status: "authenticated" },
+        checkedAt: "2026-01-01T00:00:00Z",
+        models: models.map((slug) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: null,
+        })),
+        slashCommands: [],
+        skills: [],
+        ...extra,
+      });
+
+      // 1. Project-disabled inherited antigravity falls back to project-enabled antigravity_2 (unpinned).
+      const disabledLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const disabledSuppressed: Array<boolean> = [];
+      const disabledHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        overrideModel: {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "claude-opus-5-5",
+        },
+        projectProviderOverrides: {
+          [ProviderInstanceId.make("antigravity")]: { enabled: false },
+        },
+        launched: disabledLaunched,
+        suppressedPreflight: disabledSuppressed,
+        providers: [
+          makeProvider("antigravity", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
+          makeProvider("antigravity_2", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
+        ],
+      });
+      const disabledToolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(disabledHarness.dependencies),
+          ),
+        ),
+      );
+      const disabledResult = yield* disabledToolkit
         .handle("t3_thread_launch", {
-          projectId,
-          title: "Pinned",
-          modelSelection: { provider: "antigravity", model: "gemini-4-neon" },
+          projectId: disabledHarness.projectId,
+          title: "Skip project-disabled inherited",
+          modelSelection: { model: "gemini-4-neon" },
           message: "hi",
         })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
-      yield* toolkit
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(disabledHarness.dependencies));
+      expect(disabledResult.at(-1)?.result).toMatchObject({
+        modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
+      });
+      expect(disabledLaunched[0]?.antigravityFailoverPinned).toBeUndefined();
+      expect(disabledSuppressed).toEqual([false]);
+
+      // 2. Exhausted defaultModelSelection + fallbackModelSelection uses defaultSelection.instanceId for model-only input.
+      const fallbackLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const fallbackSuppressed: Array<boolean> = [];
+      const fallbackHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        fallbackModel: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6.1-sol",
+        },
+        launched: fallbackLaunched,
+        suppressedPreflight: fallbackSuppressed,
+        providers: [
+          makeProvider("claudeAgent", "claudeAgent", ["claude-opus", "shared-model"], {
+            usageLimits: {
+              checkedAt: "2026-01-01T00:00:00Z",
+              windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 100 }],
+            },
+          }),
+          makeProvider("codex", "codex", ["gpt-6.1-sol", "shared-model"]),
+        ],
+      });
+      const fallbackToolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(fallbackHarness.dependencies),
+          ),
+        ),
+      );
+      const fallbackResult = yield* fallbackToolkit
         .handle("t3_thread_launch", {
-          projectId,
-          title: "Defaulted",
+          projectId: fallbackHarness.projectId,
+          title: "Fallback inherited instance",
+          modelSelection: { model: "shared-model" },
           message: "hi",
         })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
-      expect(launched[0]?.modelSelection).toEqual(pinnedModel);
-      expect(launched[0]?.antigravityFailoverPinned).toBe(true);
-      expect(launched[1]?.antigravityFailoverPinned).toBeUndefined();
-      expect(suppressedPreflight).toEqual([true, false]);
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(fallbackHarness.dependencies));
+      expect(fallbackResult.at(-1)?.result).toMatchObject({
+        modelSelection: { instanceId: "codex", model: "shared-model" },
+      });
+      expect(fallbackLaunched[0]?.antigravityFailoverPinned).toBeUndefined();
+      expect(fallbackSuppressed).toEqual([false]);
+    }),
+);
+
+it.effect(
+  "resolves provider-only and model-only t3_thread_launch selections against enabled advertised providers",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const suppressedPreflight: Array<boolean> = [];
+      const makeProvider = (
+        instanceId: string,
+        driver: string,
+        models: ReadonlyArray<string>,
+        enabled = true,
+      ): ServerProvider => ({
+        instanceId: ProviderInstanceId.make(instanceId),
+        driver: ProviderDriverKind.make(driver),
+        enabled,
+        installed: true,
+        status: enabled ? "ready" : "disabled",
+        version: null,
+        auth: { status: "authenticated" },
+        checkedAt: "2026-01-01T00:00:00Z",
+        models: models.map((slug) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: null,
+        })),
+        slashCommands: [],
+        skills: [],
+      });
+      const providers: Array<ServerProvider> = [
+        makeProvider("claudeAgent", "claudeAgent", ["claude-opus-5-5"], true),
+        makeProvider("antigravity", "antigravity", ["gemini-4-neon", "claude-opus-5-5"], false),
+        makeProvider("antigravity_2", "antigravity", ["gemini-4-neon", "claude-opus-5-5"], true),
+      ];
+      const { projectId, projectDefaults, dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        suppressedPreflight,
+        providers,
+      });
+      // Remove project default so model-only resolution exercises unambiguous vs ambiguous provider lookup.
+      projectDefaults.model = null;
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const launch = (
+        title: string,
+        modelSelection: {
+          readonly instanceId?: string;
+          readonly provider?: string;
+          readonly model: string;
+        },
+      ) =>
+        toolkit
+          .handle("t3_thread_launch", { projectId, title, modelSelection, message: "hi" })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((result) => result.at(-1)?.result),
+            Effect.provide(dependencies),
+          );
+
+      // Provider-only skips the disabled default instance and picks enabled antigravity_2 without pinning.
+      const providerResolved = yield* launch("Provider skips disabled", {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+      });
+      expect(providerResolved).toMatchObject({
+        modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
+      });
+
+      // Provider-only still rejects an unadvertised model.
+      expect(
+        yield* launch("Provider unadvertised", {
+          provider: "antigravity",
+          model: "nonexistent-model",
+        }),
+      ).toMatchObject({ code: "model_unavailable" });
+
+      // Model-only resolves unambiguously when a single enabled driver advertises the model.
+      const unambiguousModel = yield* launch("Model unambiguous", { model: "gemini-4-neon" });
+      expect(unambiguousModel).toMatchObject({
+        modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
+      });
+
+      // Model-only rejects ambiguous models advertised by multiple drivers and unknown models.
+      expect(yield* launch("Model ambiguous", { model: "claude-opus-5-5" })).toMatchObject({
+        code: "invalid_request",
+      });
+      expect(yield* launch("Model unknown", { model: "nonexistent-model" })).toMatchObject({
+        code: "invalid_request",
+      });
+
+      expect(launched.map((entry) => entry.antigravityFailoverPinned)).toEqual([
+        undefined,
+        undefined,
+      ]);
+      expect(suppressedPreflight).toEqual([false, false]);
     }),
 );
 

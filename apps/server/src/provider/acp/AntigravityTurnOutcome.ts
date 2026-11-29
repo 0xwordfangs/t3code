@@ -33,7 +33,8 @@ const MAX_ACP_DATA_PROPERTIES = 64;
 const MAX_SERIALIZE_DEPTH = 16;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
 const API_ERROR = /Error (\d{3}), Message: (.{1,4096}?), Status: ([A-Z_]+)/s;
-const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
+const QUOTA_EXHAUSTED =
+  /\breason:QUOTA_EXHAUSTED\b|\\?"reason\\?"\s{0,8}:\s{0,8}\\?"QUOTA_EXHAUSTED\\?"/;
 const RESOURCE_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b/;
 const HTTP_429 = /\bHTTP\s*429\b|\bstatus(?:\s*code)?(?:\s*[:=]\s*|\s+)429\b/i;
 const QUOTA_MESSAGE =
@@ -46,10 +47,21 @@ const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 // history, so every later prompt to that session fails the same way.
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
-const RESET_TIMESTAMP = /\bquotaResetTimeStamp:([^\s\]]+)/;
-const RESET_DELAY = /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]])/;
+// Bounded Go duration (e.g. `59m47.915763347s`, `135h14m37s`); small constant bounds keep matching linear-time.
+const GO_DURATION_SOURCE = String.raw`(?:\d{1,20}(?:\.\d{1,12})?(?:ns|us|µs|μs|ms|h|m|s)){1,8}`;
+const RESET_TIMESTAMP =
+  /\bquotaResetTimeStamp:([^\s\]",\\]{1,64})(?=[\s\]",\\]|$)|\\?"quotaResetTimeStamp\\?"\s{0,8}:\s{0,8}\\?"([^\s"\\]{1,64})\\?"/;
+const RESET_DELAY = new RegExp(
+  String.raw`\bquotaResetDelay:(${GO_DURATION_SOURCE})(?=[\s\]",\\]|$)|\\?"quotaResetDelay\\?"\s{0,8}:\s{0,8}\\?"(${GO_DURATION_SOURCE})\\?"`,
+);
 // google.rpc.RetryInfo, which plain rate limits carry instead of a quota reset.
-const RETRY_DELAY = /\bretryDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]])/;
+const RETRY_DELAY = new RegExp(
+  String.raw`\bretryDelay:(${GO_DURATION_SOURCE})(?=[\s\]",\\]|$)|\\?"retryDelay\\?"\s{0,8}:\s{0,8}\\?"(${GO_DURATION_SOURCE})\\?"`,
+);
+// Human-readable fallback emitted by Antigravity 1.5.16+ when structured reset fields are absent.
+const RESETS_IN_DELAY = new RegExp(
+  String.raw`\b[Rr]esets[ \t]{1,4}in[ \t]{1,4}(${GO_DURATION_SOURCE})(?=\.(?!\d)|[,;)\]}"'\\\s]|$)`,
+);
 const GO_DURATION_PART = /(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)/g;
 const GO_DURATION_UNIT_MS: Record<string, number> = {
   ns: 1e-6,
@@ -116,20 +128,77 @@ const lastStepAfter =
     return { type: row.type, payload: row.payload instanceof Uint8Array ? row.payload : null };
   };
 
-function resetAtFrom(text: string, now: DateTime.Utc): string | undefined {
-  // makeProviderFailure drops a timestamp that does not parse, so fall back to the delay.
-  const timestamp = RESET_TIMESTAMP.exec(text)?.[1];
-  if (timestamp !== undefined && Option.isSome(DateTime.make(timestamp))) return timestamp;
-  const delay = RESET_DELAY.exec(text)?.[1] ?? RETRY_DELAY.exec(text)?.[1];
+function firstCapturedGroup(pattern: RegExp, text: string): string | undefined {
+  const match = pattern.exec(text);
+  if (match === null) return undefined;
+  return match[1] ?? match[2];
+}
+
+function parseGoDurationMs(delay: string | undefined): number | undefined {
   if (delay === undefined) return undefined;
   let delayMs = 0;
   for (const [, amount, unit] of delay.matchAll(GO_DURATION_PART)) {
     delayMs += Number(amount) * (GO_DURATION_UNIT_MS[unit!] ?? 0);
     if (!Number.isFinite(delayMs) || delayMs > MAX_RESET_DELAY_MS) return undefined;
   }
-  if (!Number.isFinite(delayMs) || delayMs <= 0 || delayMs > MAX_RESET_DELAY_MS) return undefined;
+  return Number.isFinite(delayMs) && delayMs > 0 && delayMs <= MAX_RESET_DELAY_MS
+    ? delayMs
+    : undefined;
+}
+
+function resetAtFrom(text: string, now: DateTime.Utc): string | undefined {
+  // Priority: valid quotaResetTimeStamp > valid quotaResetDelay > valid retryDelay > valid "Resets in <duration>".
+  // makeProviderFailure drops a timestamp that does not parse, so fall back to the next valid delay.
+  const timestamp = firstCapturedGroup(RESET_TIMESTAMP, text);
+  if (timestamp !== undefined && Option.isSome(DateTime.make(timestamp))) return timestamp;
+  const delayMs =
+    parseGoDurationMs(firstCapturedGroup(RESET_DELAY, text)) ??
+    parseGoDurationMs(firstCapturedGroup(RETRY_DELAY, text)) ??
+    parseGoDurationMs(firstCapturedGroup(RESETS_IN_DELAY, text));
+  if (delayMs === undefined) return undefined;
   const target = DateTime.make(DateTime.toEpochMillis(now) + delayMs);
   return Option.isSome(target) ? DateTime.formatIso(target.value) : undefined;
+}
+
+const LEADING_API_ERROR_CODE = /\bError\s{1,4}([1-5]\d{2}),\s{0,4}Message:/;
+const ENVELOPE_STATUS_CODE = /\b([A-Z_]{3,64})\s{0,4}\(\s{0,4}code\s{1,4}([1-5]\d{2})\s{0,4}\)/;
+const TRAILING_API_STATUS = /,\s{0,4}Status:\s{0,4}([A-Z_]{1,64})\b/g;
+
+function lastTrailingApiStatus(text: string): string | undefined {
+  let last: string | undefined;
+  for (const match of text.matchAll(TRAILING_API_STATUS)) {
+    last = match[1];
+  }
+  return last;
+}
+
+function envelopePrefix(text: string): string {
+  const messageIndex = text.indexOf(", Message:");
+  const braceIndex = text.indexOf("{");
+  let end = text.length;
+  if (messageIndex !== -1 && messageIndex < end) end = messageIndex;
+  if (braceIndex !== -1 && braceIndex < end) end = braceIndex;
+  return text.slice(0, end);
+}
+
+function hasConflictingNonQuotaApiError(text: string, apiError: RegExpExecArray | null): boolean {
+  const trailingStatus = lastTrailingApiStatus(text) ?? apiError?.[3];
+  if (apiError !== null) {
+    return apiError[1] !== "429" && trailingStatus !== "RESOURCE_EXHAUSTED";
+  }
+  const leadingApiCode = LEADING_API_ERROR_CODE.exec(text)?.[1];
+  if (leadingApiCode !== undefined && leadingApiCode !== "429") {
+    return trailingStatus !== "RESOURCE_EXHAUSTED";
+  }
+  const envelopeStatusMatch = ENVELOPE_STATUS_CODE.exec(envelopePrefix(text));
+  if (
+    envelopeStatusMatch !== null &&
+    envelopeStatusMatch[1] !== "RESOURCE_EXHAUSTED" &&
+    envelopeStatusMatch[2] !== "429"
+  ) {
+    return true;
+  }
+  return trailingStatus !== undefined && trailingStatus !== "RESOURCE_EXHAUSTED";
 }
 
 function turnFailure(
@@ -167,7 +236,11 @@ function turnFailure(
   }
   const apiError = API_ERROR.exec(text);
   const nonQuotaPermanent = NON_QUOTA_PERMANENT.test(text);
-  if (!nonQuotaPermanent && (stopReason === "refusal" || QUOTA_EXHAUSTED.test(text))) {
+  const conflictingNonQuotaApiError = hasConflictingNonQuotaApiError(text, apiError);
+  if (
+    !nonQuotaPermanent &&
+    (stopReason === "refusal" || (!conflictingNonQuotaApiError && QUOTA_EXHAUSTED.test(text)))
+  ) {
     return reusable(
       makeProviderFailure({
         class: "usage_limit",
@@ -191,7 +264,11 @@ function turnFailure(
     };
   }
   if (apiError === null) {
-    if (!nonQuotaPermanent && (QUOTA_MESSAGE.test(text) || RESOURCE_EXHAUSTED.test(text))) {
+    if (
+      !nonQuotaPermanent &&
+      !conflictingNonQuotaApiError &&
+      (QUOTA_MESSAGE.test(text) || RESOURCE_EXHAUSTED.test(text))
+    ) {
       return reusable(
         makeProviderFailure({
           class: "usage_limit",
@@ -210,14 +287,16 @@ function turnFailure(
     );
   }
   const [, httpStatus, message, status] = apiError;
+  const effectiveStatus = lastTrailingApiStatus(text) ?? status;
   const rateLimited =
     !nonQuotaPermanent &&
-    (httpStatus === "429" || status === "RESOURCE_EXHAUSTED" || QUOTA_MESSAGE.test(message ?? ""));
+    !conflictingNonQuotaApiError &&
+    (httpStatus === "429" || effectiveStatus === "RESOURCE_EXHAUSTED");
   return reusable(
     makeProviderFailure({
       class: rateLimited ? "usage_limit" : "provider_error",
       message: message!.trim(),
-      code: status ?? null,
+      code: effectiveStatus ?? null,
       retryable: rateLimited || (!nonQuotaPermanent && Number(httpStatus) >= 500),
       resetAt: rateLimited ? (resetAtFrom(text, now) ?? null) : null,
     }),
@@ -422,13 +501,16 @@ export function classifyAntigravityPromptFailure(
     });
   }
   const apiError = API_ERROR.exec(combined);
+  const conflictingNonQuotaApiError = hasConflictingNonQuotaApiError(combined, apiError);
   const isQuotaError =
-    QUOTA_EXHAUSTED.test(combined) ||
-    QUOTA_MESSAGE.test(combined) ||
-    RESOURCE_EXHAUSTED.test(combined) ||
-    HTTP_429.test(combined) ||
-    apiError?.[1] === "429" ||
-    apiError?.[3] === "RESOURCE_EXHAUSTED";
+    cause.code !== -32602 &&
+    !conflictingNonQuotaApiError &&
+    (QUOTA_EXHAUSTED.test(combined) ||
+      QUOTA_MESSAGE.test(combined) ||
+      RESOURCE_EXHAUSTED.test(combined) ||
+      HTTP_429.test(combined) ||
+      apiError?.[1] === "429" ||
+      apiError?.[3] === "RESOURCE_EXHAUSTED");
   if (isQuotaError) {
     const trimmed = boundedErrorMessage.trim();
     return makeProviderFailure({
@@ -448,7 +530,12 @@ export function classifyAntigravityPromptFailure(
   return makeProviderFailure({
     cause,
     message: boundedErrorMessage.trim() || undefined,
-    code: String(cause.code),
+    code:
+      cause.code === -32602
+        ? String(cause.code)
+        : apiError !== null
+          ? (lastTrailingApiStatus(combined) ?? apiError[3] ?? String(cause.code))
+          : String(cause.code),
     class: "provider_error",
   });
 }

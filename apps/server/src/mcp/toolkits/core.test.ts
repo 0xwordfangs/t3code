@@ -89,12 +89,19 @@ const decodeThreadSearchResult = Schema.decodeUnknownEffect(
   ThreadToolkit.tools.t3_thread_search.successSchema,
 );
 
-const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
+const layerThreadToolkitBase = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
   Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+);
+
+const layerThreadToolkit = layerThreadToolkitBase.pipe(
+  Layer.provide(
+    Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+  ),
+  Layer.provide(ServerSettings.layerTest()),
 );
 
 const threadId = ThreadId.make("mcp-core-thread");
@@ -932,6 +939,10 @@ it.effect("search names the calling thread, so an agent can tell its own match a
           }),
         ),
         Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
@@ -1170,6 +1181,10 @@ it.effect.each([
         Layer.provide(NodeCrypto.layer),
         Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
         Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
@@ -1209,6 +1224,10 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
         Layer.provide(NodeCrypto.layer),
         Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
         Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
@@ -1767,6 +1786,531 @@ it.effect(
                     deletedAt: null,
                   },
                 } as never),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command as unknown as Record<string, unknown>);
+                  return { sequence: dispatched.length } as never;
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure unpins Antigravity failover on provider-only and model-only selections",
+  () => {
+    const dispatched: Array<Record<string, unknown>> = [];
+    const makeProvider = (
+      instanceId: string,
+      driver: string,
+      models: ReadonlyArray<string>,
+      enabled = true,
+    ) => ({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make(driver),
+      enabled,
+      installed: true,
+      status: enabled ? ("ready" as const) : ("disabled" as const),
+      version: null,
+      auth: { status: "authenticated" as const },
+      checkedAt: "2026-01-01T00:00:00Z",
+      models: models.map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: null,
+      })),
+      slashCommands: [],
+      skills: [],
+    });
+    const providers = [
+      makeProvider("codex", "codex", ["gpt-5.4"]),
+      makeProvider("antigravity", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
+      makeProvider("antigravity_2", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
+    ];
+    const threadsById: Record<
+      string,
+      {
+        readonly providerInstanceId: string;
+        readonly modelSelection: { readonly instanceId: string; readonly model: string };
+      }
+    > = {
+      "thread-ag2": {
+        providerInstanceId: "antigravity_2",
+        modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
+      },
+      "thread-codex": {
+        providerInstanceId: "codex",
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      },
+    };
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (args: Record<string, unknown>) =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: args })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      // Provider-only on a thread already using antigravity_2 keeps antigravity_2 and unpins.
+      const keepDriverInstance = yield* call({
+        threadId: "thread-ag2",
+        modelSelection: { provider: "antigravity", model: "claude-opus-5-5" },
+      });
+      expect(keepDriverInstance.isError).toBe(false);
+
+      // Provider-only on a codex thread switches to antigravity and unpins.
+      const switchToDriver = yield* call({
+        threadId: "thread-codex",
+        modelSelection: { provider: "antigravity", model: "gemini-4-neon" },
+      });
+      expect(switchToDriver.isError).toBe(false);
+
+      // Model-only inherits the thread's current instanceId and unpins.
+      const modelOnly = yield* call({
+        threadId: "thread-ag2",
+        modelSelection: { model: "claude-opus-5-5" },
+      });
+      expect(modelOnly.isError).toBe(false);
+
+      // Unadvertised model is rejected without dispatching.
+      const unadvertised = yield* call({
+        threadId: "thread-ag2",
+        modelSelection: { provider: "antigravity", model: "nonexistent-model" },
+      });
+      expect(declaredFailure(unadvertised)).toMatchObject({ code: "model_unavailable" });
+
+      // Model-only from a codex thread unambiguously resolves to antigravity without pinning.
+      const modelOnlyCrossDriver = yield* call({
+        threadId: "thread-codex",
+        modelSelection: { model: "gemini-4-neon" },
+      });
+      expect(modelOnlyCrossDriver.isError).toBe(false);
+
+      // Unknown model on model-only falls back to inheritedProvider and fails with model_unavailable.
+      const modelOnlyUnknown = yield* call({
+        threadId: "thread-codex",
+        modelSelection: { model: "nonexistent-model" },
+      });
+      expect(declaredFailure(modelOnlyUnknown)).toMatchObject({ code: "model_unavailable" });
+
+      // Pinning semantics: instanceId pins, driver-family provider unpins, legacy non-default instance alias pins.
+      const pinnedDefaultInstance = yield* call({
+        threadId: "thread-codex",
+        modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+      });
+      expect(pinnedDefaultInstance.isError).toBe(false);
+
+      const pinnedLegacyAlias = yield* call({
+        threadId: "thread-codex",
+        modelSelection: { provider: "antigravity_2", model: "gemini-4-neon" },
+      });
+      expect(pinnedLegacyAlias.isError).toBe(false);
+
+      expect(dispatched).toMatchObject([
+        {
+          type: "thread.model-selection.set",
+          threadId: "thread-ag2",
+          modelSelection: { instanceId: "antigravity_2", model: "claude-opus-5-5" },
+          antigravityFailoverPinned: false,
+        },
+        {
+          type: "provider.switch",
+          threadId: "thread-codex",
+          modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+          antigravityFailoverPinned: false,
+        },
+        {
+          type: "thread.model-selection.set",
+          threadId: "thread-ag2",
+          modelSelection: { instanceId: "antigravity_2", model: "claude-opus-5-5" },
+          antigravityFailoverPinned: false,
+        },
+        {
+          type: "provider.switch",
+          threadId: "thread-codex",
+          modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+          antigravityFailoverPinned: false,
+        },
+        {
+          type: "provider.switch",
+          threadId: "thread-codex",
+          modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+          antigravityFailoverPinned: true,
+        },
+        {
+          type: "provider.switch",
+          threadId: "thread-codex",
+          modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
+          antigravityFailoverPinned: true,
+        },
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkitBase.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed({
+                  id,
+                  projectId: "project-pin",
+                  deletedAt: null,
+                } as never),
+              getProjectThreadRecords: ({ threadId: id }) => {
+                const state = threadsById[id]!;
+                return Effect.succeed({
+                  thread: {
+                    id,
+                    projectId: "project-pin",
+                    providerInstanceId: state.providerInstanceId,
+                    modelSelection: state.modelSelection,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  },
+                } as never);
+              },
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command as unknown as Record<string, unknown>);
+                  return { sequence: dispatched.length } as never;
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure skips project-disabled instances for provider-only and model-only selections",
+  () => {
+    const dispatched: Array<Record<string, unknown>> = [];
+    const projectId = ProjectId.make("project-disabled-ag");
+    const makeProvider = (instanceId: string, driver: string, models: ReadonlyArray<string>) => ({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make(driver),
+      enabled: true,
+      installed: true,
+      status: "ready" as const,
+      version: null,
+      auth: { status: "authenticated" as const },
+      checkedAt: "2026-01-01T00:00:00Z",
+      models: models.map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: null,
+      })),
+      slashCommands: [],
+      skills: [],
+    });
+    const providers = [
+      makeProvider("codex", "codex", ["gpt-5.4"]),
+      makeProvider("antigravity", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
+      makeProvider("antigravity_2", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
+    ];
+    const threadsById: Record<
+      string,
+      {
+        readonly providerInstanceId: string;
+        readonly modelSelection: { readonly instanceId: string; readonly model: string };
+      }
+    > = {
+      "thread-codex": {
+        providerInstanceId: "codex",
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      },
+      "thread-ag1": {
+        providerInstanceId: "antigravity",
+        modelSelection: { instanceId: "antigravity", model: "claude-opus-5-5" },
+      },
+    };
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (args: Record<string, unknown>) =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: args })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      // Provider-only skips project-disabled antigravity and picks antigravity_2 (unpinned).
+      const providerOnly = yield* call({
+        threadId: "thread-codex",
+        modelSelection: { provider: "antigravity", model: "gemini-4-neon" },
+      });
+      expect(providerOnly.isError).toBe(false);
+
+      // Model-only on a thread whose inherited instance (antigravity) is disabled for the project picks antigravity_2 (unpinned).
+      const modelOnlyInheritedDisabled = yield* call({
+        threadId: "thread-ag1",
+        modelSelection: { model: "gemini-4-neon" },
+      });
+      expect(modelOnlyInheritedDisabled.isError).toBe(false);
+
+      // Model-only from a codex thread unambiguously resolves to project-enabled antigravity_2 (unpinned).
+      const modelOnlyCrossDriver = yield* call({
+        threadId: "thread-codex",
+        modelSelection: { model: "gemini-4-neon" },
+      });
+      expect(modelOnlyCrossDriver.isError).toBe(false);
+
+      expect(dispatched).toMatchObject([
+        {
+          type: "provider.switch",
+          threadId: "thread-codex",
+          modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
+          antigravityFailoverPinned: false,
+        },
+        {
+          type: "provider.switch",
+          threadId: "thread-ag1",
+          modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
+          antigravityFailoverPinned: false,
+        },
+        {
+          type: "provider.switch",
+          threadId: "thread-codex",
+          modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
+          antigravityFailoverPinned: false,
+        },
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkitBase.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            ServerSettings.layerTest({
+              projectSettingsOverrides: {
+                [projectId]: {
+                  providerInstances: {
+                    [ProviderInstanceId.make("antigravity")]: { enabled: false },
+                  },
+                },
+              },
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed({
+                  id,
+                  projectId,
+                  deletedAt: null,
+                } as never),
+              getProjectThreadRecords: ({ threadId: id }) => {
+                const state = threadsById[id]!;
+                return Effect.succeed({
+                  thread: {
+                    id,
+                    projectId,
+                    providerInstanceId: state.providerInstanceId,
+                    modelSelection: state.modelSelection,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  },
+                } as never);
+              },
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command as unknown as Record<string, unknown>);
+                  return { sequence: dispatched.length } as never;
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_configure model-only resolution does not trap on empty-catalog or disabled inherited providers",
+  () => {
+    const dispatched: Array<Record<string, unknown>> = [];
+    const projectId = ProjectId.make("project-empty-disabled");
+    const makeProvider = (
+      instanceId: string,
+      driver: string,
+      models: ReadonlyArray<string>,
+      enabled = true,
+    ) => ({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make(driver),
+      enabled,
+      installed: true,
+      status: enabled ? ("ready" as const) : ("disabled" as const),
+      version: null,
+      auth: { status: "authenticated" as const },
+      checkedAt: "2026-01-01T00:00:00Z",
+      models: models.map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: null,
+      })),
+      slashCommands: [],
+      skills: [],
+    });
+    const providers = [
+      makeProvider("codex", "codex", [], true),
+      makeProvider("codex_disabled", "codex", [], false),
+      makeProvider("claudeAgent", "claudeAgent", ["claude-opus-5-5", "only-disabled-model"], true),
+      makeProvider("antigravity", "antigravity", ["gemini-4-neon", "claude-opus-5-5"], true),
+    ];
+    const threadsById: Record<
+      string,
+      {
+        readonly providerInstanceId: string;
+        readonly modelSelection: { readonly instanceId: string; readonly model: string };
+      }
+    > = {
+      "thread-codex-empty": {
+        providerInstanceId: "codex",
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      },
+      "thread-codex-disabled": {
+        providerInstanceId: "codex_disabled",
+        modelSelection: { instanceId: "codex_disabled", model: "gpt-5.4" },
+      },
+      "thread-claude-disabled": {
+        providerInstanceId: "claudeAgent",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+      },
+    };
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (args: Record<string, unknown>) =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: args })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      // 1. Unprobed/empty-catalog codex (models: []) must not hijack gemini-4-neon from antigravity.
+      const fromEmptyCodex = yield* call({
+        threadId: "thread-codex-empty",
+        modelSelection: { model: "gemini-4-neon" },
+      });
+      expect(fromEmptyCodex.isError).toBe(false);
+
+      // 2. Globally disabled empty-catalog codex must fall through to enabled antigravity.
+      const fromDisabledCodex = yield* call({
+        threadId: "thread-codex-disabled",
+        modelSelection: { model: "gemini-4-neon" },
+      });
+      expect(fromDisabledCodex.isError).toBe(false);
+
+      // 3. Project-disabled claudeAgent with no sibling must fall through to enabled antigravity for claude-opus-5-5.
+      const crossDriverFallback = yield* call({
+        threadId: "thread-claude-disabled",
+        modelSelection: { model: "claude-opus-5-5" },
+      });
+      expect(crossDriverFallback.isError).toBe(false);
+
+      // 4. Model advertised only by project-disabled claudeAgent must fail rather than binding to disabled claudeAgent.
+      const onlyDisabledModel = yield* call({
+        threadId: "thread-claude-disabled",
+        modelSelection: { model: "only-disabled-model" },
+      });
+      expect(onlyDisabledModel.isError).toBe(true);
+
+      expect(dispatched).toMatchObject([
+        {
+          type: "provider.switch",
+          threadId: "thread-codex-empty",
+          modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+          antigravityFailoverPinned: false,
+        },
+        {
+          type: "provider.switch",
+          threadId: "thread-codex-disabled",
+          modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+          antigravityFailoverPinned: false,
+        },
+        {
+          type: "provider.switch",
+          threadId: "thread-claude-disabled",
+          modelSelection: { instanceId: "antigravity", model: "claude-opus-5-5" },
+          antigravityFailoverPinned: false,
+        },
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkitBase.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            ServerSettings.layerTest({
+              projectSettingsOverrides: {
+                [projectId]: {
+                  providerInstances: {
+                    [ProviderInstanceId.make("claudeAgent")]: { enabled: false },
+                  },
+                },
+              },
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed({
+                  id,
+                  projectId,
+                  deletedAt: null,
+                } as never),
+              getProjectThreadRecords: ({ threadId: id }) => {
+                const state = threadsById[id]!;
+                return Effect.succeed({
+                  thread: {
+                    id,
+                    projectId,
+                    providerInstanceId: state.providerInstanceId,
+                    modelSelection: state.modelSelection,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  },
+                } as never);
+              },
               dispatch: (command) =>
                 Effect.sync(() => {
                   dispatched.push(command as unknown as Record<string, unknown>);

@@ -14,12 +14,19 @@ import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  isProviderInstanceEnabledForProject,
+  resolveMcpModelSelection,
+} from "../../modelSelectionInput.ts";
+import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import {
   dispatchFailure,
   newCommandId,
   readCaller,
   readThread,
   unavailable,
 } from "../../threadAccess.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
@@ -237,19 +244,40 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
     writesThread((input) =>
       Effect.gen(function* () {
-        const modelSelection = yield* required(input.modelSelection, "modelSelection");
+        const selection = yield* required(input.modelSelection, "modelSelection");
         const {
           threads,
           projection: { thread },
         } = yield* readThread(input.threadId);
-        const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
+        const serverSettings = yield* ServerSettings.ServerSettingsService.pipe(
+          Effect.flatMap((settings) => settings.getSettings),
+          Effect.mapError(unavailable),
+        );
+        const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+        const resolved = yield* resolveMcpModelSelection({
+          selection,
+          providers,
+          inheritedInstanceId: thread.modelSelection.instanceId,
+          preferredInstanceId: thread.providerInstanceId,
+          isEnabledForProject: (instanceId) =>
+            isProviderInstanceEnabledForProject(serverSettings, thread.projectId, instanceId),
+          missingProviderMessage:
+            "Pass modelSelection.provider or modelSelection.instanceId. orchestrator_capabilities lists providers and models.",
+        });
+        if (resolved.provider !== undefined) {
+          yield* OrchestrationMcp.requireAdvertisedModel(
+            resolved.provider,
+            resolved.modelSelection.model,
+          );
+        }
+        const type = modelSelectionCommandType(thread.providerInstanceId, resolved.modelSelection);
         const result = yield* threads
           .dispatch({
             type,
             threadId: thread.id,
             commandId: yield* newCommandId(),
-            modelSelection,
-            antigravityFailoverPinned: true,
+            modelSelection: resolved.modelSelection,
+            antigravityFailoverPinned: resolved.explicitInstanceId,
           })
           .pipe(Effect.mapError(dispatchFailure));
         return { sequence: result.sequence };
