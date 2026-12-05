@@ -277,7 +277,6 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             threadId: thread.id,
             commandId: yield* newCommandId(),
             modelSelection: resolved.modelSelection,
-            antigravityFailoverPinned: resolved.explicitInstanceId,
           })
           .pipe(Effect.mapError(dispatchFailure));
         return { sequence: result.sequence };

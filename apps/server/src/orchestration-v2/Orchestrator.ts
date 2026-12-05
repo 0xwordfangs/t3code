@@ -867,19 +867,6 @@ function metadataUpdateContinuation(
       };
 }
 
-function withAntigravityFailoverPinned<
-  T extends { readonly antigravityFailoverPinned?: boolean | undefined },
->(record: T, pinned: boolean): T {
-  if (pinned) {
-    return { ...record, antigravityFailoverPinned: true };
-  }
-  if (record.antigravityFailoverPinned === undefined) {
-    return record;
-  }
-  const { antigravityFailoverPinned: _cleared, ...rest } = record;
-  return rest as T;
-}
-
 // A later command for the first message would leave the new thread committed with no run,
 // and every client would show it idle until that command landed.
 function threadCreateInitialMessage(
@@ -893,9 +880,6 @@ function threadCreateInitialMessage(
     commandId: command.commandId,
     threadId: command.threadId,
     modelSelection: command.modelSelection,
-    ...(command.antigravityFailoverPinned === undefined
-      ? {}
-      : { antigravityFailoverPinned: command.antigravityFailoverPinned }),
     dispatchMode:
       workspaceStrategy === undefined
         ? { type: "start_immediately" }
@@ -2579,14 +2563,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failureClass !== "usage_limit" &&
         failedRun?.providerInstanceId === originalModelSelection.instanceId;
       let modelSelection = originalModelSelection;
-      const queuedRunPinned =
-        followsCurrentConversation(queuedMessage) ||
-        (storedQueuedRun.antigravityFailoverPinned === undefined &&
-          originalModelSelection.instanceId === projection.thread.providerInstanceId)
-          ? projection.thread.antigravityFailoverPinned === true
-          : storedQueuedRun.antigravityFailoverPinned === true;
       const queuedPreflightAllowed =
-        !queuedRunPinned &&
         !worktreeMissing &&
         !originalProviderNonQuotaFailed &&
         storedQueuedRun.usageLimitContinuationOfRunId === undefined &&
@@ -2627,14 +2604,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         }
       }
-      const queuedRun = withAntigravityFailoverPinned(
-        {
-          ...storedQueuedRun,
-          modelSelection,
-          providerInstanceId: modelSelection.instanceId,
-        },
-        queuedRunPinned,
-      );
+      const queuedRun = {
+        ...storedQueuedRun,
+        modelSelection,
+        providerInstanceId: modelSelection.instanceId,
+      };
       // A limited provider would fail and consume every waiting message.
       if (
         usageLimitHoldsQueue(
@@ -3275,11 +3249,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const detachReason = freshContext
         ? FRESH_CONTEXT_DETACH_REASON
         : "Provider or model selection changed.";
-      const threadPinnedChanged =
-        (projection.thread.antigravityFailoverPinned === true) !== queuedRunPinned;
       yield* writeSystemEvents(
         [
-          ...(selectionChanged || threadPinnedChanged
+          ...(selectionChanged
             ? [
                 {
                   type:
@@ -3289,15 +3261,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   threadId,
                   providerInstanceId: queuedRun.providerInstanceId,
                   occurredAt: now,
-                  payload: withAntigravityFailoverPinned(
-                    {
-                      ...projection.thread,
-                      providerInstanceId: queuedRun.providerInstanceId,
-                      modelSelection: queuedRun.modelSelection,
-                      updatedAt: now,
-                    },
-                    queuedRunPinned,
-                  ),
+                  payload: {
+                    ...projection.thread,
+                    providerInstanceId: queuedRun.providerInstanceId,
+                    modelSelection: queuedRun.modelSelection,
+                    updatedAt: now,
+                  },
                 },
               ]
             : []),
@@ -3993,7 +3962,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       title: command.title,
       providerInstanceId: command.modelSelection.instanceId,
       modelSelection: command.modelSelection,
-      ...(command.antigravityFailoverPinned === true ? { antigravityFailoverPinned: true } : {}),
       runtimeMode: command.runtimeMode,
       interactionMode: command.interactionMode,
       branch: command.branch,
@@ -5423,15 +5391,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { ...thread, interactionMode: command.interactionMode, updatedAt: now };
         case "thread.model-selection.set":
         case "provider.switch":
-          return withAntigravityFailoverPinned(
-            {
-              ...thread,
-              providerInstanceId: command.modelSelection.instanceId,
-              modelSelection: command.modelSelection,
-              updatedAt: now,
-            },
-            command.antigravityFailoverPinned === true,
-          );
+          return {
+            ...thread,
+            providerInstanceId: command.modelSelection.instanceId,
+            modelSelection: command.modelSelection,
+            updatedAt: now,
+          };
       }
     })();
     if (command.type === "thread.pull-request-watch.checks-reopen") {
@@ -6265,7 +6230,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       | "turnItems"
     >;
     readonly modelSelection: ModelSelection;
-    readonly antigravityFailoverPinned: boolean;
     readonly targetRunId: OrchestrationV2Run["id"];
     readonly messageId: OrchestrationV2ConversationMessage["id"];
     readonly text: string;
@@ -6521,43 +6485,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Only a user's steer carries the picker's selection; the adapter applies it to the live turn.
       const steerCarriesSelection =
         input.delegatedCompletion === undefined && input.notification === undefined;
-      const threadPinnedChanged =
-        (input.projection.thread.antigravityFailoverPinned === true) !==
-        input.antigravityFailoverPinned;
       if (
         steerCarriesSelection &&
         (instanceChanged ||
-          !modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection) ||
-          threadPinnedChanged)
+          !modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection))
       ) {
         yield* emitEvent({
           type: instanceChanged ? "thread.provider-switched" : "thread.model-selection-updated",
           threadId: input.command.threadId,
           providerInstanceId: input.modelSelection.instanceId,
           occurredAt: now,
-          payload: withAntigravityFailoverPinned(
-            {
-              ...input.projection.thread,
-              providerInstanceId: input.modelSelection.instanceId,
-              modelSelection: input.modelSelection,
-              updatedAt: now,
-            },
-            input.antigravityFailoverPinned,
-          ),
-        });
-      }
-      if (
-        steerCarriesSelection &&
-        (targetRun.antigravityFailoverPinned === true) !== input.antigravityFailoverPinned
-      ) {
-        yield* emitEvent({
-          type: "run.updated",
-          threadId: input.command.threadId,
-          runId: targetRun.id,
-          nodeId: rootNodeId,
-          providerInstanceId: targetRun.providerInstanceId,
-          occurredAt: now,
-          payload: withAntigravityFailoverPinned(targetRun, input.antigravityFailoverPinned),
+          payload: {
+            ...input.projection.thread,
+            providerInstanceId: input.modelSelection.instanceId,
+            modelSelection: input.modelSelection,
+            updatedAt: now,
+          },
         });
       }
       yield* appendSteeringMessage({
@@ -6819,20 +6762,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
-    const restartedRun: OrchestrationV2Run = withAntigravityFailoverPinned(
-      {
-        ...targetRun,
-        providerInstanceId: input.modelSelection.instanceId,
-        modelSelection: input.modelSelection,
-        providerThreadId: restartProviderThread.id,
-        rootNodeId: nextRootNodeId,
-        activeAttemptId: nextAttemptId,
-        userMessageId: input.messageId,
-        status: "starting",
-        contextHandoffId: restartHandoff?.id ?? targetRun.contextHandoffId,
-      },
-      input.antigravityFailoverPinned,
-    );
+    const restartedRun: OrchestrationV2Run = {
+      ...targetRun,
+      providerInstanceId: input.modelSelection.instanceId,
+      modelSelection: input.modelSelection,
+      providerThreadId: restartProviderThread.id,
+      rootNodeId: nextRootNodeId,
+      activeAttemptId: nextAttemptId,
+      userMessageId: input.messageId,
+      status: "starting",
+      contextHandoffId: restartHandoff?.id ?? targetRun.contextHandoffId,
+    };
     const nextAttempt: OrchestrationV2RunAttempt = {
       id: nextAttemptId,
       runId: targetRun.id,
@@ -6885,12 +6825,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...currentRootNode, status: "interrupted", completedAt: now },
       });
     }
-    const steerCarriesSelection =
-      input.delegatedCompletion === undefined && input.notification === undefined;
-    const threadPinnedChanged =
-      (input.projection.thread.antigravityFailoverPinned === true) !==
-      input.antigravityFailoverPinned;
-    if (selectionChanged || (steerCarriesSelection && threadPinnedChanged)) {
+    if (selectionChanged) {
       yield* emitEvent({
         type: providerInstanceChanged
           ? "thread.provider-switched"
@@ -6898,15 +6833,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: input.command.threadId,
         providerInstanceId: input.modelSelection.instanceId,
         occurredAt: now,
-        payload: withAntigravityFailoverPinned(
-          {
-            ...input.projection.thread,
-            providerInstanceId: input.modelSelection.instanceId,
-            modelSelection: input.modelSelection,
-            updatedAt: now,
-          },
-          input.antigravityFailoverPinned,
-        ),
+        payload: {
+          ...input.projection.thread,
+          providerInstanceId: input.modelSelection.instanceId,
+          modelSelection: input.modelSelection,
+          updatedAt: now,
+        },
       });
     }
     if (requiresProviderThreadHandoff || requiresProviderSessionRestart) {
@@ -7809,16 +7741,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const { targetRunId } = dispatchMode;
       const steerCarriesSelection = delegatedCompletion === undefined && notification === undefined;
       const targetRun = projection.runs.find((run) => run.id === targetRunId);
-      const steerAntigravityFailoverPinned = steerCarriesSelection
-        ? (command.antigravityFailoverPinned ??
-            (command.modelSelection === undefined ||
-            modelSelectionsEqual(projection.thread.modelSelection, command.modelSelection)
-              ? projection.thread.antigravityFailoverPinned
-              : false)) === true
-        : targetRun?.antigravityFailoverPinned === true ||
-          (targetRun !== undefined &&
-            modelSelectionsEqual(projection.thread.modelSelection, targetRun.modelSelection) &&
-            projection.thread.antigravityFailoverPinned === true);
       yield* dispatchSteerIntoRun({
         command,
         events,
@@ -7827,7 +7749,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection: steerCarriesSelection
           ? modelSelection
           : (targetRun?.modelSelection ?? modelSelection),
-        antigravityFailoverPinned: steerAntigravityFailoverPinned,
         delegatedCompletion,
         ...(notification === undefined ? {} : { notification }),
         targetRunId,
@@ -7899,21 +7820,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (inheritedQueueTail !== undefined && command.modelSelection === undefined) {
       modelSelection = inheritedQueueTail.modelSelection;
     }
-    const baseSelection = inheritedQueueTail?.modelSelection ?? projection.thread.modelSelection;
-    const basePinned =
-      inheritedQueueTail !== undefined
-        ? inheritedQueueTail.antigravityFailoverPinned
-        : projection.thread.antigravityFailoverPinned;
-    const antigravityFailoverPinned =
-      command.antigravityFailoverPinned ??
-      (command.modelSelection === undefined ||
-      modelSelectionsEqual(baseSelection, command.modelSelection) ||
-      (command.restartContinuationOfRunId !== undefined &&
-        command.modelSelection.instanceId === baseSelection.instanceId)
-        ? basePinned
-        : false);
     const shouldPreflightAntigravity =
-      antigravityFailoverPinned !== true &&
       !shouldQueue &&
       command.usageLimitContinuationOfRunId === undefined &&
       command.restartContinuationOfRunId === undefined &&
@@ -8129,37 +8036,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               .map((candidate) => candidate.queuePosition ?? candidate.ordinal),
           ) + 1;
       }
-      let effectiveBasePinned: boolean | undefined = projection.thread.antigravityFailoverPinned;
-      if (inheritedQueueTail !== undefined) {
-        let effectiveInstanceId = projection.thread.providerInstanceId;
-        for (const queuedRun of queuedRunsInDeliveryOrder(projection)) {
-          if (
-            followsCurrentConversation(
-              projection.messages.find((message) => message.id === queuedRun.userMessageId),
-            )
-          ) {
-            continue;
-          }
-          effectiveBasePinned =
-            queuedRun.antigravityFailoverPinned === true ||
-            (queuedRun.antigravityFailoverPinned === undefined &&
-              effectiveBasePinned === true &&
-              queuedRun.modelSelection.instanceId === effectiveInstanceId)
-              ? true
-              : queuedRun.antigravityFailoverPinned === false
-                ? false
-                : undefined;
-          effectiveInstanceId = queuedRun.modelSelection.instanceId;
-          if (queuedRun.id === inheritedQueueTail.id) break;
-        }
-      }
-      const explicitQueuedUnpin =
-        command.antigravityFailoverPinned === false ||
-        (effectiveBasePinned === false && antigravityFailoverPinned !== true) ||
-        (effectiveBasePinned === true &&
-          command.modelSelection !== undefined &&
-          !modelSelectionsEqual(baseSelection, command.modelSelection) &&
-          antigravityFailoverPinned !== true);
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
@@ -8206,11 +8082,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
-        ...(antigravityFailoverPinned === true
-          ? { antigravityFailoverPinned: true }
-          : explicitQueuedUnpin
-            ? { antigravityFailoverPinned: false }
-            : {}),
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -8398,13 +8269,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (transfer) => transfer.id !== pendingMergeBackTransfer?.id,
     );
     const now = yield* DateTime.now;
-    const nextThreadPinned = antigravityFailoverPinned === true;
-    const threadPinnedChanged =
-      (projection.thread.antigravityFailoverPinned === true) !== nextThreadPinned;
     if (
       !modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
-      projection.thread.providerInstanceId !== modelSelection.instanceId ||
-      threadPinnedChanged
+      projection.thread.providerInstanceId !== modelSelection.instanceId
     ) {
       yield* emit(
         events,
@@ -8417,15 +8284,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: command.threadId,
         providerInstanceId: modelSelection.instanceId,
         occurredAt: now,
-        payload: withAntigravityFailoverPinned(
-          {
-            ...projection.thread,
-            providerInstanceId: modelSelection.instanceId,
-            modelSelection,
-            updatedAt: now,
-          },
-          nextThreadPinned,
-        ),
+        payload: {
+          ...projection.thread,
+          providerInstanceId: modelSelection.instanceId,
+          modelSelection,
+          updatedAt: now,
+        },
       });
     }
     if (
@@ -8635,7 +8499,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...wakeWorkStartedAt(projection, command),
         ...(freshContext ? { freshContext: true } : {}),
-        ...(antigravityFailoverPinned === true ? { antigravityFailoverPinned: true } : {}),
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -9443,7 +9306,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
-      ...(antigravityFailoverPinned === true ? { antigravityFailoverPinned: true } : {}),
     };
     const attempt: OrchestrationV2RunAttempt = {
       id: attemptId,
@@ -9994,26 +9856,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.title === undefined ? {} : { title: command.title }),
         ordinal: (yield* subagentCount(command.parentThreadId)) + 1,
       });
-      const childThread: OrchestrationV2AppThread = withAntigravityFailoverPinned(
-        {
-          ...makeSubagentChildThread({
-            parentThread: parentProjection.thread,
-            childThreadId,
-            parentNodeId: taskNodeId,
-            activeProviderThreadId: null,
-            providerInstanceId: command.modelSelection.instanceId,
-            modelSelection: command.modelSelection,
-            title: taskTitle,
-            now,
-            createdBy: command.createdBy,
-            creationSource: command.creationSource,
-          }),
-          runtimeMode: command.runtimeMode,
-          interactionMode: command.interactionMode,
-          ...(command.workspaceStrategy === undefined ? {} : { branch: null, worktreePath: null }),
-        },
-        command.antigravityFailoverPinned === true,
-      );
+      const childThread: OrchestrationV2AppThread = {
+        ...makeSubagentChildThread({
+          parentThread: parentProjection.thread,
+          childThreadId,
+          parentNodeId: taskNodeId,
+          activeProviderThreadId: null,
+          providerInstanceId: command.modelSelection.instanceId,
+          modelSelection: command.modelSelection,
+          title: taskTitle,
+          now,
+          createdBy: command.createdBy,
+          creationSource: command.creationSource,
+        }),
+        runtimeMode: command.runtimeMode,
+        interactionMode: command.interactionMode,
+        ...(command.workspaceStrategy === undefined ? {} : { branch: null, worktreePath: null }),
+      };
       const task: OrchestrationV2Subagent = {
         id: taskNodeId,
         threadId: command.parentThreadId,
@@ -10131,7 +9990,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         text: command.task,
         attachments: [],
         modelSelection: command.modelSelection,
-        ...(command.antigravityFailoverPinned === true ? { antigravityFailoverPinned: true } : {}),
         dispatchMode:
           command.workspaceStrategy === undefined
             ? { type: "start_immediately" }
@@ -12039,20 +11897,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     });
 
-    const promotedPin =
-      followsCurrentConversation(queuedMessage) ||
-      (queuedRun.antigravityFailoverPinned === undefined &&
-        modelSelection.instanceId === projection.thread.providerInstanceId)
-        ? projection.thread.antigravityFailoverPinned === true
-        : queuedRun.antigravityFailoverPinned === true;
-
     yield* dispatchSteerIntoRun({
       command,
       events,
       effects,
       projection,
       modelSelection,
-      antigravityFailoverPinned: promotedPin,
       targetRunId: command.targetRunId,
       messageId: queuedMessage.id,
       text: queuedMessage.text,
@@ -16619,6 +16469,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const activeAntigravityFailoverAttempts = new Set<string>();
+  const recordedAntigravityQuotaAttempts = new Set<string>();
+  const MAX_RECORDED_ANTIGRAVITY_QUOTA_ATTEMPTS = 4096;
+  const markAntigravityQuotaAttemptRecorded = (key: string) => {
+    if (recordedAntigravityQuotaAttempts.has(key)) return false;
+    if (recordedAntigravityQuotaAttempts.size >= MAX_RECORDED_ANTIGRAVITY_QUOTA_ATTEMPTS) {
+      const oldest = recordedAntigravityQuotaAttempts.values().next().value;
+      if (oldest !== undefined) recordedAntigravityQuotaAttempts.delete(oldest);
+    }
+    recordedAntigravityQuotaAttempts.add(key);
+    return true;
+  };
   const selectedAntigravityFailoverAttempts = new Set<string>();
   const committingAntigravityFailoverAttempts = new Set<string>();
   const pendingAntigravityFailoverAttempts = new Map<string, number>();
@@ -16681,7 +16542,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       options?: { readonly ignorePendingStop?: boolean },
     ): Effect.fn.Return<"pending" | "superseded" | "settled"> {
       if (run.status !== "failed") return "settled";
-      if (run.antigravityFailoverPinned === true) return "settled";
       const requestedKey = failoverAttemptKey(run);
       const committingBeforeRead = committingAntigravityFailoverAttempts.has(requestedKey);
       const projectionResult = yield* projectionStore
@@ -16759,8 +16619,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* recheckSupersededInStore({ includeSelected: false });
       }
       if (
-        projection.thread.antigravityFailoverPinned === true ||
-        liveRun.antigravityFailoverPinned === true ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         projection.thread.settledOverride === "settled" ||
@@ -16829,7 +16687,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   );
 
   const attemptAntigravityQuotaFailover = Effect.fn("Orchestrator.attemptAntigravityQuotaFailover")(
-    function* (threadId: ThreadId, failedRunId: RunId, failedAttemptKey: string) {
+    function* (
+      threadId: ThreadId,
+      failedRunId: RunId,
+      failedAttemptKey: string,
+      failedEventOccurredAt: DateTime.Utc,
+    ) {
       let attemptKey: string = failedAttemptKey;
       let releaseFailoverReservation: Effect.Effect<void> = Effect.void;
       const abortForPendingStop = () => {
@@ -16842,25 +16705,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const projection = yield* readCommandProjection(threadId).pipe(
           Effect.orElseSucceed(() => null),
         );
-        if (
-          projection === null ||
-          projection.thread.antigravityFailoverPinned === true ||
-          projection.thread.archivedAt !== null ||
-          projection.thread.deletedAt !== null ||
-          projection.thread.settledOverride === "settled"
-        ) {
+        if (projection === null) {
           return false;
         }
         const run = projection.runs.find((candidate) => candidate.id === failedRunId);
         if (run !== undefined) {
           attemptKey = failoverAttemptKey(run);
         }
+        if (run === undefined || run.status !== "failed") {
+          return false;
+        }
+        // Post-terminal metadata updates (cohort disposal, deletion, completion delivery) re-emit
+        // `run.updated(failed)` with a later `occurredAt` or for an already-handled attempt.
         if (
-          run === undefined ||
-          run.status !== "failed" ||
-          run.antigravityFailoverPinned === true ||
-          latestExecutedRun(projection.runs)?.id !== failedRunId ||
-          projection.runtimeRequests.some((request) => request.status === "pending")
+          (run.completedAt !== null &&
+            DateTime.toEpochMillis(failedEventOccurredAt) !==
+              DateTime.toEpochMillis(run.completedAt)) ||
+          recordedAntigravityQuotaAttempts.has(attemptKey)
         ) {
           return false;
         }
@@ -16877,22 +16738,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
             })),
           );
-        if (runErrorItems.some((item) => item.type === "run_interrupt_request")) {
-          return false;
-        }
         const failure = latestRootProviderFailure(run, runErrorItems);
         if (failure?.class !== "usage_limit") {
           return false;
         }
-        if (abortForPendingStop()) {
+        const recordQuotaExhausted = () =>
+          markAntigravityQuotaAttemptRecorded(attemptKey)
+            ? antigravityFailover.recordQuotaExhausted({
+                instanceId: run.providerInstanceId,
+                model: run.modelSelection.model,
+                resetAt: failure.resetAt ?? null,
+              })
+            : Effect.void;
+        const threadEligibleForFailover =
+          projection.thread.archivedAt === null &&
+          projection.thread.deletedAt === null &&
+          projection.thread.settledOverride !== "settled" &&
+          latestExecutedRun(projection.runs)?.id === failedRunId &&
+          !projection.runtimeRequests.some((request) => request.status === "pending") &&
+          !runErrorItems.some((item) => item.type === "run_interrupt_request");
+        if (!threadEligibleForFailover || abortForPendingStop()) {
+          yield* recordQuotaExhausted();
           return false;
         }
         activeAntigravityFailoverAttempts.add(attemptKey);
-        yield* antigravityFailover.recordQuotaExhausted({
-          instanceId: run.providerInstanceId,
-          model: run.modelSelection.model,
-          resetAt: failure.resetAt ?? null,
-        });
+        yield* recordQuotaExhausted();
         if (abortForPendingStop()) {
           return false;
         }
@@ -17588,7 +17458,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (run.status === "failed") {
             const attemptKey = pendingFailoverAttemptKey ?? failoverAttemptKey(run);
             const failedOver = yield* threadDispatch
-              .withLock(threadId, attemptAntigravityQuotaFailover(threadId, run.id, attemptKey))
+              .withLock(
+                threadId,
+                attemptAntigravityQuotaFailover(
+                  threadId,
+                  run.id,
+                  attemptKey,
+                  stored.event.occurredAt,
+                ),
+              )
               .pipe(
                 Effect.catchCause((cause) =>
                   Effect.logWarning("Failed to attempt Antigravity quota failover", {

@@ -1578,8 +1578,6 @@ const make = Effect.gen(function* () {
     readonly optionBaseline?: ReadonlyArray<ProviderOptionSelection> | undefined;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
-    /** Caller-pinned provider instances must not be rewritten by Antigravity pre-flight failover. */
-    readonly explicitProviderInstanceId?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
@@ -1724,11 +1722,7 @@ const make = Effect.gen(function* () {
     };
     let supportedRuntimeModes = provider.supportedRuntimeModes;
     let releaseReservation: Effect.Effect<void> | undefined;
-    if (
-      provider.driver === "antigravity" &&
-      input.skipProjectEnablementFilter !== true &&
-      input.explicitProviderInstanceId !== true
-    ) {
+    if (provider.driver === "antigravity" && input.skipProjectEnablementFilter !== true) {
       const preflight = yield* antigravityFailover.preflightSelection({
         projectId: input.parent.thread.projectId,
         selection: resolvedSelection,
@@ -2882,9 +2876,8 @@ const make = Effect.gen(function* () {
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
       // An explicit provider/model target wins. Options alone refine the configured
       // role selection, whose provider/model and option baseline still apply.
-      const explicitProviderInstanceId = input.target?.providerInstanceId !== undefined;
       const hasExplicitModelTarget =
-        explicitProviderInstanceId ||
+        input.target?.providerInstanceId !== undefined ||
         input.target?.driverKind !== undefined ||
         input.target?.model !== undefined;
       let roleTarget = input.target;
@@ -2959,7 +2952,6 @@ const make = Effect.gen(function* () {
         parent,
         target: roleTarget,
         providers,
-        explicitProviderInstanceId,
         ...(optionBaseline === undefined ? {} : { optionBaseline }),
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
       });
@@ -3030,7 +3022,6 @@ const make = Effect.gen(function* () {
             ),
             ...(input.title === undefined ? {} : { title: input.title }),
             modelSelection: target.modelSelection,
-            ...(explicitProviderInstanceId ? { antigravityFailoverPinned: true } : {}),
             runtimeMode,
             interactionMode,
             ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
@@ -3040,10 +3031,6 @@ const make = Effect.gen(function* () {
             completionWake: input.mode === "wait" ? "settled_only" : "always",
           })
           .pipe(
-            Effect.provideService(
-              AntigravityFailover.SuppressAntigravityPreflight,
-              explicitProviderInstanceId,
-            ),
             Effect.mapError((error) =>
               error._tag === "ThreadManagementProviderInstanceDisabledError"
                 ? threadManagementFailure(error)
@@ -3353,7 +3340,6 @@ const make = Effect.gen(function* () {
                     .getThreadShell(threadId)
                     .pipe(Effect.mapError(threadManagementFailure))
                 : null;
-              const explicitProviderInstanceId = request.target?.providerInstanceId !== undefined;
               const target = yield* resolveTargetRechecking({
                 parent,
                 target:
@@ -3364,7 +3350,6 @@ const make = Effect.gen(function* () {
                         providerInstanceId: committedThread.modelSelection.instanceId,
                       },
                 providers,
-                explicitProviderInstanceId,
                 skipProjectEnablementFilter: isRetryOfAcceptedCreation,
               });
               const resolvedModelSelection = yield* Effect.gen(function* () {
@@ -3407,7 +3392,6 @@ const make = Effect.gen(function* () {
                     projectId: parent.thread.projectId,
                     title,
                     modelSelection: target.modelSelection,
-                    ...(explicitProviderInstanceId ? { antigravityFailoverPinned: true } : {}),
                     runtimeMode,
                     interactionMode,
                     branch: parent.thread.branch,
@@ -3418,10 +3402,6 @@ const make = Effect.gen(function* () {
                     ...(initialMessage === undefined ? {} : { initialMessage }),
                   })
                   .pipe(
-                    Effect.provideService(
-                      AntigravityFailover.SuppressAntigravityPreflight,
-                      explicitProviderInstanceId,
-                    ),
                     Effect.mapError((error) =>
                       failure(
                         "orchestration_error",
@@ -3455,14 +3435,9 @@ const make = Effect.gen(function* () {
                       }),
                       threadId,
                       modelSelection: resolvedModelSelection,
-                      ...(explicitProviderInstanceId ? { antigravityFailoverPinned: true } : {}),
                       dispatchMode: { type: "start_immediately" },
                     })
                     .pipe(
-                      Effect.provideService(
-                        AntigravityFailover.SuppressAntigravityPreflight,
-                        explicitProviderInstanceId,
-                      ),
                       Effect.provideService(DispatchModeLimit, {
                         runtimeMode: currentParent.runtimeMode,
                         interactionMode: currentParent.interactionMode,

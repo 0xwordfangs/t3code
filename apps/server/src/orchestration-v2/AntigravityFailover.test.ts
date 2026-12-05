@@ -5,7 +5,6 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
-  EventId,
   GoogleAccountVerificationUrl,
   MessageId,
   ProjectId,
@@ -13,7 +12,7 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
-  ScheduledTaskId,
+  RunId,
   ThreadId,
   type OrchestrationV2DomainEvent,
   type ServerProvider,
@@ -42,6 +41,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -53,12 +53,11 @@ import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as AntigravityFailover from "./AntigravityFailover.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
-import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import * as RestartContinuation from "./RestartContinuation.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
@@ -1049,6 +1048,92 @@ describe("AntigravityFailover layer persistence, load spreading, and LRU", () =>
           assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
         }).pipe(Effect.provide(makeFailoverLayer()));
 
+        // Monotonic cooldown: a shorter/null resetAt must never shorten an active longer cooldown,
+        // and refreshes recordedAtMs so its immediate refreshInstance probe cannot early-clear it.
+        const nowBeforeMonotonic = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          yield* failover.recordQuotaExhausted({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            resetAt: formatIso(nowBeforeMonotonic + 4 * 60 * 60 * 1_000),
+          });
+          yield* TestClock.adjust("2 minutes");
+          const nowOnSecondHit = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+          yield* failover.recordQuotaExhausted({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            resetAt: null,
+          });
+          // A lagging 0% probe stamped >60s after the first hit but <60s after the second hit
+          // must not early-clear the preserved 4h cooldown.
+          yield* Ref.update(providersRef, (providers) =>
+            providers.map((provider) =>
+              provider.instanceId === selection.instanceId
+                ? {
+                    ...provider,
+                    usageLimits: makeLimits(
+                      [{ id: "3p-5h", usedPercent: 0 }],
+                      formatIso(nowOnSecondHit + 5_000),
+                    ),
+                  }
+                : provider,
+            ),
+          );
+          assert.equal(
+            (yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }))
+              ?.toInstanceId,
+            ProviderInstanceId.make("antigravity_2"),
+          );
+          yield* TestClock.adjust("10 minutes");
+          assert.equal(
+            (yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }))
+              ?.toInstanceId,
+            ProviderInstanceId.make("antigravity_2"),
+          );
+          yield* TestClock.adjust("4 hours");
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+        }).pipe(Effect.provide(makeFailoverLayer()));
+
+        // Non-oauth-personal instances must never write cooldown entries that could leak across auth switches.
+        const nowBeforeNonPersonal = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+        yield* Ref.update(providersRef, (providers) =>
+          providers.map((provider) =>
+            provider.instanceId === selection.instanceId
+              ? {
+                  ...provider,
+                  auth: { status: "authenticated", type: "gemini-api-key" },
+                }
+              : provider,
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          yield* failover.recordQuotaExhausted({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            resetAt: formatIso(nowBeforeNonPersonal + 2 * 60 * 60 * 1_000),
+          });
+        }).pipe(Effect.provide(makeFailoverLayer()));
+        yield* Ref.update(providersRef, (providers) =>
+          providers.map((provider) =>
+            provider.instanceId === selection.instanceId
+              ? {
+                  ...provider,
+                  auth: {
+                    status: "authenticated",
+                    type: "oauth-personal",
+                    email: "carol@example.com",
+                  },
+                }
+              : provider,
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+        }).pipe(Effect.provide(makeFailoverLayer()));
+
         // Corrupt JSON on disk falls back gracefully to an empty map without failing startup.
         yield* fs.writeFileString(cooldownsFilePath, "{corrupt-json");
         yield* Effect.gen(function* () {
@@ -1616,6 +1701,9 @@ function makeIntegrationLayer(input: {
   readonly databaseLayer?: NonNullable<
     Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2]
   >["databaseLayer"];
+  readonly serverConfigLayer?: Layer.Layer<
+    ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path
+  >;
   readonly wrapFailover?: (
     inner: AntigravityFailover.AntigravityFailoverShape,
   ) => AntigravityFailover.AntigravityFailoverShape;
@@ -1661,7 +1749,14 @@ function makeIntegrationLayer(input: {
   );
   const layerDatabase = input.databaseLayer ?? SqlitePersistence.layerMemory;
   const baseFailover = AntigravityFailover.layer.pipe(
-    Layer.provide(Layer.mergeAll(layerProviderRegistry, layerSettings, layerDatabase)),
+    Layer.provide(
+      Layer.mergeAll(
+        layerProviderRegistry,
+        layerSettings,
+        layerDatabase,
+        ...(input.serverConfigLayer === undefined ? [] : [input.serverConfigLayer]),
+      ),
+    ),
   );
   const layerFailover =
     input.wrapFailover === undefined
@@ -1697,6 +1792,7 @@ function makeIntegrationLayer(input: {
     Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
     Layer.provideMerge(layerThreadMgmt),
     Layer.provideMerge(layerFailover),
+    Layer.provideMerge(layerSettings),
     Layer.provide(
       Layer.mergeAll(
         layerAdapters,
@@ -1704,7 +1800,6 @@ function makeIntegrationLayer(input: {
         Layer.mock(ProjectService.ProjectService)({}),
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-        layerSettings,
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         NodeServices.layer,
         NodeCrypto.layer,
@@ -1729,6 +1824,47 @@ function makeIntegrationLayer(input: {
     Layer.provide(layerThreadMgmt),
   );
   return Layer.merge(layerMcp, layerRecovery);
+}
+
+function makeCooldownConfig(cwd: string, prefix: string) {
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix });
+    const configLayer = ServerConfig.layerTest(cwd, baseDir).pipe(
+      Layer.provideMerge(NodeServices.layer),
+      Layer.orDie,
+    );
+    const stateDir = yield* Effect.map(ServerConfig.ServerConfig, (config) => config.stateDir).pipe(
+      Effect.provide(configLayer),
+    );
+    return {
+      fs,
+      path,
+      baseDir,
+      configLayer,
+      cooldownsFilePath: path.join(stateDir, "antigravity-quota-cooldowns.json"),
+    };
+  });
+}
+
+function readPersistedCooldowns(fs: FileSystem.FileSystem, filePath: string) {
+  return fs.readFileString(filePath).pipe(
+    Effect.map(
+      (raw) =>
+        JSON.parse(raw) as {
+          readonly version: number;
+          readonly entries: Record<
+            string,
+            {
+              readonly untilMs: number;
+              readonly recordedAtMs: number;
+              readonly accountEmail?: string;
+            }
+          >;
+        },
+    ),
+  );
 }
 
 describe("Antigravity auto-failover integration", () => {
@@ -2396,59 +2532,75 @@ describe("Antigravity auto-failover integration", () => {
       }),
   );
 
-  it.live(
-    "skips pre-flight failover when target.providerInstanceId is pinned while keeping role-routed pre-flight active",
+  it.effect(
+    "keeps healthy explicitly selected Antigravity account during pre-flight and routes exhausted or cooldown accounts to backup",
     () =>
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("antigravity-explicit-pin");
+        yield* TestClock.setTime(NOW);
+        const cwd = yield* checkpointWorkspace("antigravity-explicit-preflight");
         const recordedTurns: Array<{
           readonly instanceId: ProviderInstanceId;
           readonly threadId: ThreadId;
           readonly text: string;
           readonly model: string;
         }> = [];
-        const providers = [
+        const agy1 = ProviderInstanceId.make("antigravity");
+        const agy2 = ProviderInstanceId.make("antigravity_2");
+        const initialProviders = [
           makeAntigravityProvider("antigravity", {
             displayName: "AGY-1",
             usageLimits: makeLimits([
-              { id: "3p-5h", usedPercent: 100 },
+              { id: "3p-5h", usedPercent: 85 },
               { id: "gemini-5h", usedPercent: 10 },
             ]),
           }),
           makeAntigravityProvider("antigravity_2", {
             displayName: "AGY-2",
-            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 15 }]),
+            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 0 }]),
           }),
         ];
-        const parentThreadId = ThreadId.make("thread:parent-explicit-pin");
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(initialProviders);
+        const parentThreadId = ThreadId.make("thread:parent-explicit-preflight");
+        const parentStarted = yield* Deferred.make<void>();
+        const releaseParent = yield* Deferred.make<void>();
         const layer = makeIntegrationLayer({
-          name: "antigravity-explicit-pin",
+          name: "antigravity-explicit-preflight",
           cwd,
-          providers,
+          providers: initialProviders,
+          providersRef,
           settings: {
             agentRoleModels: {
               design: {
-                instanceId: ProviderInstanceId.make("antigravity"),
+                instanceId: agy1,
                 model: "claude-opus-5-5",
               },
             },
           },
           recordedTurns,
-          outcomeFor: () => ({ behavior: "succeed", assistantText: "Done." }),
+          outcomeFor: (_instanceId, turn) =>
+            turn.threadId === parentThreadId
+              ? {
+                  behavior: "succeed",
+                  assistantText: "Parent running.",
+                  pause: { onStarted: parentStarted, release: releaseParent },
+                }
+              : { behavior: "succeed", assistantText: "Done." },
         });
 
         yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
 
           yield* orchestrator.dispatch({
             type: "thread.create",
-            commandId: CommandId.make("create-parent-pin"),
+            commandId: CommandId.make("create-parent-preflight"),
             threadId: parentThreadId,
             projectId: PROJECT_ID,
-            title: "Parent pin",
+            title: "Parent preflight",
             modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
+              instanceId: agy1,
               model: "gemini-4-neon",
             },
             runtimeMode: "full-access",
@@ -2460,72 +2612,182 @@ describe("Antigravity auto-failover integration", () => {
           });
           yield* orchestrator.dispatch({
             type: "message.dispatch",
-            commandId: CommandId.make("start-parent-pin"),
+            commandId: CommandId.make("start-parent-preflight"),
             threadId: parentThreadId,
-            messageId: MessageId.make("message:parent-pin"),
+            messageId: MessageId.make("message:parent-preflight"),
             text: "Start parent",
             attachments: [],
             dispatchMode: { type: "start_immediately" },
             createdBy: "user",
             creationSource: "web",
           });
+          yield* Deferred.await(parentStarted);
           const scope: McpInvocationScope = {
-            environmentId: EnvironmentId.make("environment:antigravity-explicit-pin"),
-            requestNamespace: "provider-session:antigravity-explicit-pin",
+            environmentId: EnvironmentId.make("environment:antigravity-explicit-preflight"),
+            requestNamespace: "provider-session:antigravity-explicit-preflight",
             thread: {
               threadId: parentThreadId,
-              providerSessionId: "provider-session:antigravity-explicit-pin",
-              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              providerSessionId: "provider-session:antigravity-explicit-preflight",
+              providerInstanceId: agy1,
             },
             client: undefined,
             capabilities: new Set(["orchestration"]),
             issuedAt: 1,
           };
 
-          const pinnedDelegation = yield* mcp.delegateTask(scope, {
-            target: {
-              providerInstanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            task: "Stay on explicitly pinned instance.",
+          // Healthy explicit target (85% < 100%) stays on AGY-1 even when AGY-2 is at 0%.
+          const healthyDelegation = yield* mcp.delegateTask(scope, {
+            target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+            task: "Stay on healthy selected instance.",
             mode: "async",
-            clientRequestId: "req-pinned-delegate",
+            clientRequestId: "req-healthy-delegate",
           });
-          assert.equal(pinnedDelegation.providerInstanceId, ProviderInstanceId.make("antigravity"));
+          assert.equal(healthyDelegation.providerInstanceId, agy1);
 
-          const pinnedThread = yield* mcp.createThreads(scope, {
+          const healthyThread = yield* mcp.createThreads(scope, {
             threads: [
               {
-                title: "Pinned thread",
-                prompt: "Stay on pinned instance during initial dispatch.",
-                target: {
-                  providerInstanceId: ProviderInstanceId.make("antigravity"),
-                  model: "claude-opus-5-5",
-                },
+                title: "Healthy thread",
+                prompt: "Stay on healthy selected instance during initial dispatch.",
+                target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
               },
             ],
-            clientRequestId: "req-pinned-create-thread",
+            clientRequestId: "req-healthy-create-thread",
           });
-          assert.equal(
-            pinnedThread.threads[0]?.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
+          assert.equal(healthyThread.threads[0]?.providerInstanceId, agy1);
+          const healthyThreadProjection = yield* orchestrator.getThreadProjection(
+            healthyThread.threads[0]!.threadId,
           );
-          const pinnedThreadProjection = yield* orchestrator.getThreadProjection(
-            pinnedThread.threads[0]!.threadId,
+          assert.equal(healthyThreadProjection.runs[0]?.providerInstanceId, agy1);
+
+          // Exhausted AGY-1 (100%) routes both explicit target and role-routed delegation to AGY-2.
+          yield* Ref.set(providersRef, [
+            makeAntigravityProvider("antigravity", {
+              displayName: "AGY-1",
+              usageLimits: makeLimits([
+                { id: "3p-5h", usedPercent: 100 },
+                { id: "gemini-5h", usedPercent: 10 },
+              ]),
+            }),
+            makeAntigravityProvider("antigravity_2", {
+              displayName: "AGY-2",
+              usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 0 }]),
+            }),
+          ]);
+
+          const exhaustedDelegation = yield* mcp.delegateTask(scope, {
+            target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+            task: "Preflight routes exhausted explicit target to backup.",
+            mode: "async",
+            clientRequestId: "req-exhausted-delegate",
+          });
+          assert.equal(exhaustedDelegation.providerInstanceId, agy2);
+
+          const exhaustedThread = yield* mcp.createThreads(scope, {
+            threads: [
+              {
+                title: "Exhausted thread",
+                prompt: "Preflight routes exhausted explicit target to backup.",
+                target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+              },
+            ],
+            clientRequestId: "req-exhausted-create-thread",
+          });
+          assert.equal(exhaustedThread.threads[0]?.providerInstanceId, agy2);
+          const exhaustedThreadProjection = yield* orchestrator.getThreadProjection(
+            exhaustedThread.threads[0]!.threadId,
           );
-          assert.equal(
-            pinnedThreadProjection.runs[0]?.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
+          assert.equal(exhaustedThreadProjection.runs[0]?.providerInstanceId, agy2);
 
           const roleDelegation = yield* mcp.delegateTask(scope, {
             role: "design",
-            task: "Role-routed work still pre-flight fails over.",
+            task: "Role-routed work also pre-flight fails over.",
             mode: "async",
             clientRequestId: "req-role-delegate",
           });
-          assert.equal(roleDelegation.providerInstanceId, ProviderInstanceId.make("antigravity_2"));
-        }).pipe(Effect.provide(layer));
+          assert.equal(roleDelegation.providerInstanceId, agy2);
+
+          // Active runtime cooldown routes explicit target to AGY-2 even when probe shows 85%.
+          yield* Ref.set(providersRef, initialProviders);
+          yield* failover.recordQuotaExhausted({
+            instanceId: agy1,
+            model: "claude-opus-5-5",
+            resetAt: FUTURE_RESET,
+          });
+
+          const cooldownDelegation = yield* mcp.delegateTask(scope, {
+            target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+            task: "Preflight routes cooldown explicit target to backup.",
+            mode: "async",
+            clientRequestId: "req-cooldown-delegate",
+          });
+          assert.equal(cooldownDelegation.providerInstanceId, agy2);
+
+          const cooldownThread = yield* mcp.createThreads(scope, {
+            threads: [
+              {
+                title: "Cooldown thread",
+                prompt: "Preflight routes cooldown explicit target to backup.",
+                target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+              },
+            ],
+            clientRequestId: "req-cooldown-create-thread",
+          });
+          assert.equal(cooldownThread.threads[0]?.providerInstanceId, agy2);
+
+          // Project-disabled explicit target must still be rejected even when 100% exhausted/cooldown.
+          const serverSettings = yield* ServerSettingsService.ServerSettingsService;
+          yield* serverSettings.updateSettings({
+            projectSettingsOverrides: {
+              [PROJECT_ID]: {
+                providerInstances: {
+                  [agy1]: { enabled: false },
+                },
+              },
+            },
+          });
+          yield* Ref.set(providersRef, [
+            makeAntigravityProvider("antigravity", {
+              displayName: "AGY-1",
+              usageLimits: makeLimits([
+                { id: "3p-5h", usedPercent: 100 },
+                { id: "gemini-5h", usedPercent: 10 },
+              ]),
+            }),
+            makeAntigravityProvider("antigravity_2", {
+              displayName: "AGY-2",
+              usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 0 }]),
+            }),
+          ]);
+          const disabledDelegateExit = yield* Effect.exit(
+            mcp.delegateTask(scope, {
+              target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+              task: "Disabled explicit target must not bypass via preflight.",
+              mode: "async",
+              clientRequestId: "req-project-disabled-delegate",
+            }),
+          );
+          assert.isTrue(Exit.isFailure(disabledDelegateExit));
+          const disabledCreateExit = yield* Effect.exit(
+            mcp.createThreads(scope, {
+              threads: [
+                {
+                  title: "Disabled explicit thread",
+                  prompt: "Disabled explicit target must not bypass via preflight.",
+                  target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+                },
+              ],
+              clientRequestId: "req-project-disabled-create-thread",
+            }),
+          );
+          assert.isTrue(Exit.isFailure(disabledCreateExit));
+
+          yield* Deferred.succeed(releaseParent, undefined);
+          yield* worker.drain();
+        }).pipe(
+          Effect.ensuring(Deferred.succeed(releaseParent, undefined).pipe(Effect.ignore)),
+          Effect.provide(layer),
+        );
       }),
   );
 
@@ -3330,231 +3592,1126 @@ describe("Antigravity auto-failover integration", () => {
   );
 
   it.effect(
-    "R2-CF-06: suppresses reactive usage_limit failover for pinned delegate_task (async and wait) while unpinned control still fails over",
+    "R2-CF-06: explicit healthy Antigravity selection across delegate_task, create_threads, thread.create, provider.switch, and thread.model-selection.set records cooldown and reactively fails over on usage_limit",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW);
-        const cwd = yield* checkpointWorkspace("antigravity-r2-cf06-delegate");
-        const recordedTurns: Array<{
-          readonly instanceId: ProviderInstanceId;
-          readonly threadId: ThreadId;
-          readonly text: string;
-          readonly model: string;
-        }> = [];
-        const providers = [
-          makeAntigravityProvider("antigravity", {
-            displayName: "AGY-1",
-            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 100 }]),
-          }),
-          makeAntigravityProvider("antigravity_2", {
-            displayName: "AGY-2",
-            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 15 }]),
-          }),
-        ];
-        const parentThreadId = ThreadId.make("thread:parent-r2-cf06-delegate");
-        const releaseParent = yield* Deferred.make<void>();
-        const parentStarted = yield* Deferred.make<void>();
-        const layer = makeIntegrationLayer({
-          name: "antigravity-r2-cf06-delegate",
-          cwd,
-          providers,
-          recordedTurns,
-          outcomeFor: (instanceId, turn) => {
-            if (turn.threadId === parentThreadId) {
-              return {
-                behavior: "succeed",
-                assistantText: "Parent done.",
-                pause: { onStarted: parentStarted, release: releaseParent },
+        const cwd = yield* checkpointWorkspace("antigravity-r2-cf06-reactive");
+        const agy1 = ProviderInstanceId.make("antigravity");
+        const agy2 = ProviderInstanceId.make("antigravity_2");
+        const cooldownKey = AntigravityFailover.antigravityCooldownKey(agy1, "claude-opus-5-5");
+
+        const runReactiveCase = <E, R>(
+          caseName: string,
+          execute: (ctx: {
+            readonly orchestrator: Orchestrator.OrchestratorV2["Service"];
+            readonly mcp: OrchestratorMcpService.OrchestratorMcpService["Service"];
+            readonly worker: EffectWorker.OrchestrationEffectWorkerV2["Service"];
+            readonly scope: McpInvocationScope;
+            readonly recordedTurns: ReadonlyArray<{
+              readonly instanceId: ProviderInstanceId;
+              readonly threadId: ThreadId;
+              readonly text: string;
+              readonly model: string;
+            }>;
+          }) => Effect.Effect<ThreadId, E, R>,
+        ) =>
+          Effect.gen(function* () {
+            const { fs, configLayer, cooldownsFilePath } = yield* makeCooldownConfig(
+              cwd,
+              `t3-agy-r2-cf06-${caseName}-`,
+            );
+            const recordedTurns: Array<{
+              readonly instanceId: ProviderInstanceId;
+              readonly threadId: ThreadId;
+              readonly text: string;
+              readonly model: string;
+            }> = [];
+            const providers = [
+              makeAntigravityProvider("antigravity", {
+                displayName: "AGY-1",
+                usageLimits: makeLimits([
+                  { id: "3p-5h", usedPercent: 85 },
+                  { id: "gemini-5h", usedPercent: 10 },
+                ]),
+              }),
+              makeAntigravityProvider("antigravity_2", {
+                displayName: "AGY-2",
+                usageLimits: makeLimits([
+                  { id: "3p-5h", usedPercent: 15 },
+                  { id: "gemini-5h", usedPercent: 15 },
+                ]),
+              }),
+            ];
+            const parentThreadId = ThreadId.make(`thread:parent-${caseName}`);
+            const parentStarted = yield* Deferred.make<void>();
+            const releaseParent = yield* Deferred.make<void>();
+            const layer = makeIntegrationLayer({
+              name: `antigravity-r2-cf06-${caseName}`,
+              cwd,
+              providers,
+              serverConfigLayer: configLayer,
+              recordedTurns,
+              outcomeFor: (instanceId, turn) => {
+                if (turn.threadId === parentThreadId) {
+                  return {
+                    behavior: "succeed",
+                    assistantText: "Parent running.",
+                    pause: { onStarted: parentStarted, release: releaseParent },
+                  };
+                }
+                return instanceId === agy1
+                  ? { behavior: "usage_limit" }
+                  : { behavior: "succeed", assistantText: "BACKUP_AGY2_RESULT" };
+              },
+            });
+
+            yield* Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+              const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+
+              yield* orchestrator.dispatch({
+                type: "thread.create",
+                commandId: CommandId.make(`create-parent-${caseName}`),
+                threadId: parentThreadId,
+                projectId: PROJECT_ID,
+                title: `Parent ${caseName}`,
+                modelSelection: { instanceId: agy1, model: "gemini-4-neon" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: cwd,
+                createdBy: "user",
+                creationSource: "web",
+              });
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`start-parent-${caseName}`),
+                threadId: parentThreadId,
+                messageId: MessageId.make(`message:parent-${caseName}`),
+                text: "Keep parent active.",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "web",
+              });
+              yield* Deferred.await(parentStarted);
+              const scope: McpInvocationScope = {
+                environmentId: EnvironmentId.make(`environment:${caseName}`),
+                requestNamespace: `provider-session:${caseName}`,
+                thread: {
+                  threadId: parentThreadId,
+                  providerSessionId: `provider-session:${caseName}`,
+                  providerInstanceId: agy1,
+                },
+                client: undefined,
+                capabilities: new Set(["orchestration"]),
+                issuedAt: 1,
               };
+
+              const targetThreadId = yield* execute({
+                orchestrator,
+                mcp,
+                worker,
+                scope,
+                recordedTurns,
+              });
+              const projection = yield* orchestrator.getThreadProjection(targetThreadId);
+              assert.equal(projection.thread.providerInstanceId, agy2);
+              assert.equal(projection.runs[0]?.status, "completed");
+              assert.deepEqual(
+                projection.attempts.map((attempt) => attempt.providerInstanceId),
+                [agy1, agy2],
+              );
+              assert.deepEqual(
+                recordedTurns
+                  .filter((turn) => turn.threadId === targetThreadId)
+                  .map((turn) => turn.instanceId),
+                [agy1, agy2],
+              );
+              assert.isTrue(yield* fs.exists(cooldownsFilePath));
+              const persisted = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+              assert.isDefined(persisted.entries[cooldownKey]);
+              assert.isAbove(persisted.entries[cooldownKey]!.untilMs, NOW);
+            }).pipe(
+              Effect.ensuring(Deferred.succeed(releaseParent, undefined).pipe(Effect.ignore)),
+              Effect.provide(layer),
+            );
+          }).pipe(Effect.provide(NodeServices.layer));
+
+        yield* runReactiveCase("delegate-async", ({ orchestrator, mcp, worker, scope }) =>
+          Effect.gen(function* () {
+            const waitCompleted = yield* orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "subagent.updated" &&
+                  event.threadId === scope.thread!.threadId &&
+                  event.payload.status === "completed",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped({ startImmediately: true }),
+            );
+            const delegated = yield* mcp.delegateTask(scope, {
+              target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+              task: "ASYNC_REACTIVE_TASK",
+              mode: "async",
+              clientRequestId: "r2-cf06-async",
+            });
+            assert.equal(delegated.providerInstanceId, agy1);
+            yield* Fiber.join(waitCompleted);
+            yield* worker.drain();
+            return delegated.childThreadId!;
+          }),
+        );
+
+        yield* runReactiveCase("delegate-wait", ({ mcp, scope }) =>
+          Effect.gen(function* () {
+            const waited = yield* mcp.delegateTask(scope, {
+              target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+              task: "WAIT_REACTIVE_TASK",
+              mode: "wait",
+              timeoutMs: 10_000,
+              clientRequestId: "r2-cf06-wait",
+            });
+            assert.equal(waited.status, "completed");
+            assert.equal(waited.providerInstanceId, agy2);
+            assert.include(waited.summary ?? "", "BACKUP_AGY2_RESULT");
+            return waited.childThreadId!;
+          }),
+        );
+
+        yield* runReactiveCase("create-threads", ({ orchestrator, mcp, worker, scope }) =>
+          Effect.gen(function* () {
+            const parentThreadId = scope.thread!.threadId;
+            const waitCompleted = yield* orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "run.updated" &&
+                  event.threadId !== parentThreadId &&
+                  event.payload.status === "completed",
+              ),
+              Stream.take(1),
+              Stream.runHead,
+              Effect.forkScoped({ startImmediately: true }),
+            );
+            const created = yield* mcp.createThreads(scope, {
+              threads: [
+                {
+                  title: "Create threads explicit",
+                  prompt: "CREATE_THREADS_REACTIVE",
+                  target: { providerInstanceId: agy1, model: "claude-opus-5-5" },
+                },
+              ],
+              clientRequestId: "r2-cf06-create-threads",
+            });
+            assert.equal(created.threads[0]?.providerInstanceId, agy1);
+            const threadId = created.threads[0]!.threadId;
+            const completedEvent = yield* Fiber.join(waitCompleted);
+            assert.isTrue(Option.isSome(completedEvent));
+            if (Option.isSome(completedEvent)) {
+              assert.equal(completedEvent.value.threadId, threadId);
             }
-            return instanceId === ProviderInstanceId.make("antigravity")
-              ? { behavior: "usage_limit" }
-              : { behavior: "succeed", assistantText: "BACKUP_AGY2_RESULT" };
-          },
-        });
+            yield* worker.drain();
+            return threadId;
+          }),
+        );
 
-        yield* Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
-          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
-          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* runReactiveCase("thread-create-launch", ({ orchestrator, worker }) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make("thread:r2-cf06-launch");
+            const waitCompleted = yield* orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "run.updated" &&
+                  event.threadId === threadId &&
+                  event.payload.status === "completed",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped({ startImmediately: true }),
+            );
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("create-r2-cf06-launch"),
+              threadId,
+              projectId: PROJECT_ID,
+              title: "Launch explicit instance",
+              modelSelection: { instanceId: agy1, model: "claude-opus-5-5" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: cwd,
+              createdBy: "agent",
+              creationSource: "mcp",
+              initialMessage: {
+                messageId: MessageId.make("message:r2-cf06-launch"),
+                text: "LAUNCH_REACTIVE_TASK",
+                attachments: [],
+              },
+            });
+            yield* Fiber.join(waitCompleted);
+            yield* worker.drain();
+            return threadId;
+          }),
+        );
 
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("create-parent-r2-cf06-delegate"),
-            threadId: parentThreadId,
-            projectId: PROJECT_ID,
-            title: "Parent R2-CF-06 delegate",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("start-parent-r2-cf06-delegate"),
-            threadId: parentThreadId,
-            messageId: MessageId.make("message:parent-r2-cf06-delegate"),
-            text: "Keep parent active.",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(parentStarted);
+        yield* runReactiveCase(
+          "provider-switch-configure",
+          ({ orchestrator, mcp, worker, scope }) =>
+            Effect.gen(function* () {
+              const threadId = ThreadId.make("thread:r2-cf06-provider-switch");
+              yield* orchestrator.dispatch({
+                type: "thread.create",
+                commandId: CommandId.make("create-r2-cf06-provider-switch"),
+                threadId,
+                projectId: PROJECT_ID,
+                title: "Provider switch configure",
+                modelSelection: { instanceId: agy2, model: "gemini-4-neon" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: cwd,
+                createdBy: "agent",
+                creationSource: "mcp",
+              });
+              yield* orchestrator.dispatch({
+                type: "provider.switch",
+                commandId: CommandId.make("switch-r2-cf06-provider"),
+                threadId,
+                modelSelection: { instanceId: agy1, model: "claude-opus-5-5" },
+              });
+              const waitCompleted = yield* orchestrator.streamDomainEvents.pipe(
+                Stream.filter(
+                  (event) =>
+                    event.type === "run.updated" &&
+                    event.threadId === threadId &&
+                    event.payload.status === "completed",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+                Effect.forkScoped({ startImmediately: true }),
+              );
+              yield* mcp.sendToThread(scope, {
+                threadId,
+                message: "AFTER_PROVIDER_SWITCH",
+                clientRequestId: "r2-cf06-send-after-switch",
+              });
+              yield* Fiber.join(waitCompleted);
+              yield* worker.drain();
+              return threadId;
+            }),
+        );
 
-          const scope: McpInvocationScope = {
-            environmentId: EnvironmentId.make("environment:r2-cf06-delegate"),
-            requestNamespace: "provider-session:r2-cf06-delegate",
-            thread: {
-              threadId: parentThreadId,
-              providerSessionId: "provider-session:r2-cf06-delegate",
-              providerInstanceId: ProviderInstanceId.make("antigravity"),
-            },
-            client: undefined,
-            capabilities: new Set(["orchestration"]),
-            issuedAt: 1,
-          };
-
-          // 1A: Pinned async delegate_task stays on antigravity and fails cleanly on usage_limit.
-          const waitAsyncFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "subagent.updated" &&
-                event.threadId === parentThreadId &&
-                (event.payload.status === "failed" || event.payload.status === "completed"),
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped,
-          );
-          const asyncPinned = yield* mcp.delegateTask(scope, {
-            target: {
-              providerInstanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            task: "PINNED_ASYNC_TASK",
-            mode: "async",
-            clientRequestId: "r2-cf06-async",
-          });
-          assert.equal(asyncPinned.providerInstanceId, ProviderInstanceId.make("antigravity"));
-          yield* Fiber.join(waitAsyncFailed);
-          yield* worker.drain();
-
-          const asyncChild = yield* orchestrator.getThreadProjection(asyncPinned.childThreadId!);
-          assert.isTrue(asyncChild.thread.antigravityFailoverPinned);
-          assert.isTrue(asyncChild.runs[0]?.antigravityFailoverPinned);
-          assert.equal(
-            asyncChild.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-          assert.equal(asyncChild.runs[0]?.status, "failed");
-          assert.equal(asyncChild.attempts.length, 1);
-          assert.deepEqual(
-            recordedTurns
-              .filter((turn) => turn.threadId === asyncPinned.childThreadId)
-              .map((turn) => turn.instanceId),
-            [ProviderInstanceId.make("antigravity")],
-          );
-
-          // 1B: Pinned wait delegate_task also stays on antigravity and returns failure without failover.
-          const waitPinned = yield* mcp.delegateTask(scope, {
-            target: {
-              providerInstanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            task: "PINNED_WAIT_TASK",
-            mode: "wait",
-            timeoutMs: 10_000,
-            clientRequestId: "r2-cf06-wait",
-          });
-          assert.equal(waitPinned.status, "failed");
-          assert.equal(waitPinned.providerInstanceId, ProviderInstanceId.make("antigravity"));
-          assert.deepEqual(
-            recordedTurns
-              .filter((turn) => turn.threadId === waitPinned.childThreadId)
-              .map((turn) => turn.instanceId),
-            [ProviderInstanceId.make("antigravity")],
-          );
-
-          // Unpinned control (omits providerInstanceId): still fails over to antigravity_2.
-          const unpinnedControl = yield* mcp.delegateTask(scope, {
-            target: { model: "claude-opus-5-5" },
-            task: "UNPINNED_CONTROL_TASK",
-            mode: "wait",
-            timeoutMs: 10_000,
-            clientRequestId: "r2-cf06-unpinned-control",
-          });
-          assert.equal(unpinnedControl.status, "completed");
-          assert.equal(
-            unpinnedControl.providerInstanceId,
-            ProviderInstanceId.make("antigravity_2"),
-          );
-          assert.include(unpinnedControl.summary ?? "", "BACKUP_AGY2_RESULT");
-        }).pipe(
-          Effect.ensuring(Deferred.succeed(releaseParent, undefined).pipe(Effect.ignore)),
-          Effect.provide(layer),
+        yield* runReactiveCase(
+          "model-selection-set-configure",
+          ({ orchestrator, mcp, worker, scope }) =>
+            Effect.gen(function* () {
+              const threadId = ThreadId.make("thread:r2-cf06-model-set");
+              yield* orchestrator.dispatch({
+                type: "thread.create",
+                commandId: CommandId.make("create-r2-cf06-model-set"),
+                threadId,
+                projectId: PROJECT_ID,
+                title: "Model selection configure",
+                modelSelection: { instanceId: agy1, model: "gemini-4-neon" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: cwd,
+                createdBy: "agent",
+                creationSource: "mcp",
+              });
+              yield* orchestrator.dispatch({
+                type: "thread.model-selection.set",
+                commandId: CommandId.make("set-r2-cf06-model"),
+                threadId,
+                modelSelection: { instanceId: agy1, model: "claude-opus-5-5" },
+              });
+              const waitCompleted = yield* orchestrator.streamDomainEvents.pipe(
+                Stream.filter(
+                  (event) =>
+                    event.type === "run.updated" &&
+                    event.threadId === threadId &&
+                    event.payload.status === "completed",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+                Effect.forkScoped({ startImmediately: true }),
+              );
+              yield* mcp.sendToThread(scope, {
+                threadId,
+                message: "AFTER_MODEL_SELECTION_SET",
+                clientRequestId: "r2-cf06-send-after-model-set",
+              });
+              yield* Fiber.join(waitCompleted);
+              yield* worker.drain();
+              return threadId;
+            }),
         );
       }),
   );
 
   it.effect(
-    "R2-CF-06: preserves pinning across idle create_threads, t3_thread_launch, post-configure send, queued follow-up promotion, and clears pin on unpinned switch",
+    "decodes legacy SQLite rows carrying antigravityFailoverPinned and reactively fails over with cooldown persistence",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW);
-        const cwd = yield* checkpointWorkspace("antigravity-r2-cf06-followups");
-        const recordedTurns: Array<{
+        const cwd = yield* checkpointWorkspace("antigravity-legacy-pin-sqlite");
+        const { fs, path, baseDir, configLayer, cooldownsFilePath } = yield* makeCooldownConfig(
+          cwd,
+          "t3-agy-legacy-pin-",
+        );
+        const dbPath = path.join(baseDir, "legacy-state.sqlite");
+        const threadId = ThreadId.make("thread:legacy-pin-compat");
+        const agy1 = ProviderInstanceId.make("antigravity");
+        const agy2 = ProviderInstanceId.make("antigravity_2");
+        const providers = [
+          makeAntigravityProvider("antigravity", {
+            displayName: "AGY-1",
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 10 }]),
+          }),
+          makeAntigravityProvider("antigravity_2", {
+            displayName: "AGY-2",
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 20 }]),
+          }),
+        ];
+
+        // Phase 1: create persisted thread, run, and v2 orchestration_events rows.
+        const dbLayer1 = SqlitePersistence.layerFromPath(dbPath).pipe(
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const layer1 = makeIntegrationLayer({
+          name: "antigravity-legacy-phase1",
+          cwd,
+          providers,
+          databaseLayer: dbLayer1,
+          recordedTurns: [],
+          outcomeFor: () => ({ behavior: "succeed", assistantText: "Legacy turn 1 context." }),
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-legacy-compat"),
+            threadId,
+            projectId: PROJECT_ID,
+            title: "Legacy pinned thread",
+            modelSelection: { instanceId: agy1, model: "gemini-4-neon" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const waitRun1 = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.threadId === threadId &&
+                event.payload.ordinal === 1 &&
+                event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("msg-legacy-1"),
+            threadId,
+            messageId: MessageId.make("message:legacy-1"),
+            text: "Remember LEGACY_CONTEXT.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* Fiber.join(waitRun1);
+          // Let background post-run effects (e.g. checkpoint.capture) settle before closing layer1
+          // so SQLite outbox rows are not left running across the simulated restart.
+          const phase1RunId = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id;
+          yield* outbox.awaitSettled(`effect:checkpoint.capture:${phase1RunId}`);
+          yield* worker.drain();
+        }).pipe(Effect.provide(layer1));
+
+        // Phase 2: inject legacy `antigravityFailoverPinned: true` into SQLite JSON rows and verify store decoding.
+        const dbLayerInspect = SqlitePersistence.layerFromPath(dbPath).pipe(
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const storeDecodeLayer = Layer.mergeAll(
+          dbLayerInspect,
+          ProjectionStore.layer.pipe(Layer.provide(dbLayerInspect)),
+          OrchestrationEventStore.layer.pipe(Layer.provide(dbLayerInspect)),
+        );
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const eventStore = yield* OrchestrationEventStore.OrchestrationEventStore;
+
+          const injectPinField = (rawJson: string) =>
+            JSON.stringify({
+              ...(JSON.parse(rawJson) as Record<string, unknown>),
+              antigravityFailoverPinned: true,
+            });
+
+          const threadRows = yield* sql<{ readonly payload_json: string }>`
+            SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+          `;
+          assert.lengthOf(threadRows, 1);
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = ${injectPinField(threadRows[0]!.payload_json)}
+            WHERE thread_id = ${threadId}
+          `;
+
+          const runRows = yield* sql<{ readonly run_id: string; readonly payload_json: string }>`
+            SELECT run_id, payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId}
+          `;
+          assert.lengthOf(runRows, 1);
+          yield* sql`
+            UPDATE orchestration_v2_projection_runs
+            SET payload_json = ${injectPinField(runRows[0]!.payload_json)}
+            WHERE run_id = ${runRows[0]!.run_id}
+          `;
+
+          const eventTables = yield* sql<{ readonly name: string }>`
+            SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'orchestration_events'
+          `;
+          assert.lengthOf(eventTables, 1);
+          const eventRows = yield* sql<{
+            readonly sequence: number;
+            readonly payload_json: string;
+          }>`
+            SELECT sequence, payload_json
+            FROM orchestration_events
+            WHERE aggregate_kind = 'thread'
+              AND stream_id = ${threadId}
+              AND application_event_version = 2
+              AND event_type IN ('thread.created', 'run.created', 'run.updated')
+          `;
+          assert.isNotEmpty(eventRows);
+          for (const row of eventRows) {
+            yield* sql`
+              UPDATE orchestration_events
+              SET payload_json = ${injectPinField(row.payload_json)}
+              WHERE sequence = ${row.sequence}
+            `;
+          }
+
+          const shell = yield* projectionStore.getThreadShell(threadId);
+          assert.equal(shell?.id, threadId);
+          const decodedProjection = yield* projectionStore.getThreadProjection(threadId);
+          assert.equal(decodedProjection.runs.length, 1);
+          const agentEvents = yield* eventStore
+            .readAgentEvents({ threadId })
+            .pipe(Stream.runCollect);
+          assert.isNotEmpty(agentEvents);
+          const maxSeq = yield* eventStore.latestApplicationSequence;
+          const appEvents = yield* eventStore
+            .readApplicationEvents({ afterSequence: 0, throughSequence: maxSeq })
+            .pipe(Stream.runCollect);
+          assert.isNotEmpty(appEvents);
+        }).pipe(Effect.provide(storeDecodeLayer));
+
+        // Phase 3: reboot against legacy DB and verify usage_limit records cooldown and fails over to AGY-2.
+        const recordedTurns2: Array<{
           readonly instanceId: ProviderInstanceId;
           readonly threadId: ThreadId;
           readonly text: string;
           readonly model: string;
         }> = [];
+        const dbLayer2 = SqlitePersistence.layerFromPath(dbPath).pipe(
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const layer2 = makeIntegrationLayer({
+          name: "antigravity-legacy-phase3",
+          cwd,
+          providers,
+          databaseLayer: dbLayer2,
+          serverConfigLayer: configLayer,
+          recordedTurns: recordedTurns2,
+          outcomeFor: (instanceId) =>
+            instanceId === agy1
+              ? { behavior: "usage_limit" }
+              : { behavior: "succeed", assistantText: "Recovered legacy thread on AGY-2." },
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const waitRun2 = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.threadId === threadId &&
+                event.payload.ordinal === 2 &&
+                event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("msg-legacy-2"),
+            threadId,
+            messageId: MessageId.make("message:legacy-2"),
+            text: "Continue legacy thread.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* Fiber.join(waitRun2);
+          yield* worker.drain();
+
+          const finalProjection = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(finalProjection.thread.providerInstanceId, agy2);
+          const run2 = finalProjection.runs.find((run) => run.ordinal === 2)!;
+          assert.equal(run2.status, "completed");
+          assert.deepEqual(
+            finalProjection.attempts
+              .filter((attempt) => attempt.runId === run2.id)
+              .map((attempt) => attempt.providerInstanceId),
+            [agy1, agy2],
+          );
+          assert.deepEqual(
+            recordedTurns2.map((turn) => turn.instanceId),
+            [agy1, agy2],
+          );
+          assert.include(recordedTurns2[1]?.text ?? "", "LEGACY_CONTEXT");
+          assert.isTrue(yield* fs.exists(cooldownsFilePath));
+          const persisted = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+          const cooldownKey = AntigravityFailover.antigravityCooldownKey(agy1, "gemini-4-neon");
+          assert.isDefined(persisted.entries[cooldownKey]);
+          assert.isAbove(persisted.entries[cooldownKey]!.untilMs, NOW);
+        }).pipe(Effect.provide(layer2));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "recordQuotaExhausted still persists cooldown to antigravity-quota-cooldowns.json when a live run hits usage_limit on a failover-ineligible thread",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const cwd = yield* checkpointWorkspace("antigravity-ineligible-cooldown");
+        const agy1 = ProviderInstanceId.make("antigravity");
+        const cooldownKey = AntigravityFailover.antigravityCooldownKey(agy1, "gemini-4-neon");
+
+        const runIneligibleScenario = <E, R>(
+          name: string,
+          runScenario: (ctx: {
+            readonly orchestrator: Orchestrator.OrchestratorV2["Service"];
+            readonly worker: EffectWorker.OrchestrationEffectWorkerV2["Service"];
+            readonly threadId: ThreadId;
+            readonly runId: RunId;
+            readonly runStarted: Deferred.Deferred<void>;
+            readonly releaseRun: Deferred.Deferred<void>;
+            readonly armFinalizeGate: (
+              entered: Deferred.Deferred<void>,
+              release: Deferred.Deferred<void>,
+            ) => void;
+            readonly armPinGate: (
+              entered: Deferred.Deferred<void>,
+              release: Deferred.Deferred<void>,
+            ) => void;
+            readonly armFailoverGate: (
+              entered: Deferred.Deferred<void>,
+              release: Deferred.Deferred<void>,
+            ) => void;
+          }) => Effect.Effect<void, E, R>,
+        ) =>
+          Effect.gen(function* () {
+            const { fs, configLayer, cooldownsFilePath } = yield* makeCooldownConfig(
+              cwd,
+              `t3-agy-ineligible-${name}-`,
+            );
+            const recordedTurns: Array<{
+              readonly instanceId: ProviderInstanceId;
+              readonly threadId: ThreadId;
+              readonly text: string;
+              readonly model: string;
+            }> = [];
+            const providers = [
+              makeAntigravityProvider("antigravity", {
+                displayName: "AGY-1",
+                usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 10 }]),
+              }),
+              makeAntigravityProvider("antigravity_2", {
+                displayName: "AGY-2",
+                usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 10 }]),
+              }),
+            ];
+            const threadId = ThreadId.make(`thread:ineligible-${name}`);
+            const runStarted = yield* Deferred.make<void>();
+            const releaseRun = yield* Deferred.make<void>();
+            const cooldownRecorded = yield* Deferred.make<void>();
+            let finalizeGate:
+              | {
+                  skipRemaining: number;
+                  readonly entered: Deferred.Deferred<void>;
+                  readonly release: Deferred.Deferred<void>;
+                }
+              | undefined;
+            let pinGate:
+              | {
+                  readonly entered: Deferred.Deferred<void>;
+                  readonly release: Deferred.Deferred<void>;
+                }
+              | undefined;
+            let failoverGate:
+              | {
+                  readonly entered: Deferred.Deferred<void>;
+                  readonly release: Deferred.Deferred<void>;
+                }
+              | undefined;
+
+            const layer = makeIntegrationLayer({
+              name: `antigravity-ineligible-${name}`,
+              cwd,
+              providers,
+              serverConfigLayer: configLayer,
+              recordedTurns,
+              outcomeFor: () => ({
+                behavior: "usage_limit",
+                pause: { onStarted: runStarted, release: releaseRun },
+              }),
+              wrapProjectionStore: (store) => ({
+                ...store,
+                getRun: (id, rid) => {
+                  const gate = finalizeGate;
+                  if (gate !== undefined && id === threadId) {
+                    if (gate.skipRemaining > 0) {
+                      gate.skipRemaining -= 1;
+                      return store.getRun(id, rid);
+                    }
+                    finalizeGate = undefined;
+                    return Deferred.succeed(gate.entered, undefined).pipe(
+                      Effect.andThen(Deferred.await(gate.release)),
+                      Effect.andThen(store.getRun(id, rid)),
+                    );
+                  }
+                  return store.getRun(id, rid);
+                },
+                getThread: (id) => {
+                  const gate = pinGate;
+                  if (gate !== undefined && id === threadId) {
+                    pinGate = undefined;
+                    return Deferred.succeed(gate.entered, undefined).pipe(
+                      Effect.andThen(Deferred.await(gate.release)),
+                      Effect.andThen(store.getThread(id)),
+                    );
+                  }
+                  return store.getThread(id);
+                },
+              }),
+              wrapFailover: (inner) => ({
+                ...inner,
+                recordQuotaExhausted: (input) =>
+                  inner
+                    .recordQuotaExhausted(input)
+                    .pipe(
+                      Effect.ensuring(
+                        input.instanceId === agy1
+                          ? Deferred.succeed(cooldownRecorded, undefined).pipe(Effect.ignore)
+                          : Effect.void,
+                      ),
+                    ),
+                isAntigravityInstance: (instanceId) => {
+                  const gate = failoverGate;
+                  if (gate !== undefined && instanceId === agy1) {
+                    failoverGate = undefined;
+                    return Deferred.succeed(gate.entered, undefined).pipe(
+                      Effect.andThen(Deferred.await(gate.release)),
+                      Effect.andThen(inner.isAntigravityInstance(instanceId)),
+                    );
+                  }
+                  return inner.isAntigravityInstance(instanceId);
+                },
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+
+              yield* orchestrator.dispatch({
+                type: "thread.create",
+                commandId: CommandId.make(`create-ineligible-${name}`),
+                threadId,
+                projectId: PROJECT_ID,
+                title: `Ineligible ${name}`,
+                modelSelection: { instanceId: agy1, model: "gemini-4-neon" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: cwd,
+                createdBy: "user",
+                creationSource: "web",
+              });
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`msg-ineligible-${name}`),
+                threadId,
+                messageId: MessageId.make(`message:ineligible-${name}`),
+                text: `Run ${name}`,
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "web",
+              });
+              yield* Deferred.await(runStarted);
+              const runId = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id;
+
+              yield* runScenario({
+                orchestrator,
+                worker,
+                threadId,
+                runId,
+                runStarted,
+                releaseRun,
+                armFinalizeGate: (entered, release) => {
+                  finalizeGate = { skipRemaining: 1, entered, release };
+                },
+                armPinGate: (entered, release) => {
+                  pinGate = { entered, release };
+                },
+                armFailoverGate: (entered, release) => {
+                  failoverGate = { entered, release };
+                },
+              });
+
+              yield* Deferred.await(cooldownRecorded);
+
+              const projection = yield* orchestrator.getThreadProjection(threadId);
+              assert.equal(projection.thread.providerInstanceId, agy1);
+              assert.deepEqual(
+                projection.attempts.map((attempt) => attempt.providerInstanceId),
+                [agy1],
+              );
+              assert.deepEqual(
+                recordedTurns.map((turn) => turn.instanceId),
+                [agy1],
+              );
+              assert.isTrue(yield* fs.exists(cooldownsFilePath));
+              const persisted = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+              assert.isDefined(persisted.entries[cooldownKey]);
+              assert.isAbove(persisted.entries[cooldownKey]!.untilMs, NOW);
+            }).pipe(
+              Effect.ensuring(Deferred.succeed(releaseRun, undefined).pipe(Effect.ignore)),
+              Effect.provide(layer),
+            );
+          }).pipe(Effect.provide(NodeServices.layer));
+
+        // 1. Settled thread (`settledOverride: "settled"`): settle wins the thread lock ahead of failover.
+        yield* runIneligibleScenario("settled", (ctx) =>
+          Effect.gen(function* () {
+            const finalizeEntered = yield* Deferred.make<void>();
+            const releaseFinalize = yield* Deferred.make<void>();
+            const pinEntered = yield* Deferred.make<void>();
+            const releasePin = yield* Deferred.make<void>();
+            yield* Effect.gen(function* () {
+              // Pause shouldFinalizeRun after RunExecutionService releases threadDispatch.withLock on turn start.
+              ctx.armFinalizeGate(finalizeEntered, releaseFinalize);
+              yield* Deferred.succeed(ctx.releaseRun, undefined);
+              yield* Deferred.await(finalizeEntered);
+
+              ctx.armPinGate(pinEntered, releasePin);
+              const pinFiber = yield* ctx.orchestrator
+                .dispatch({
+                  type: "thread.pin",
+                  commandId: CommandId.make("pin-hold-settle"),
+                  threadId: ctx.threadId,
+                })
+                .pipe(Effect.forkChild({ startImmediately: true }));
+              yield* Deferred.await(pinEntered);
+
+              // Queues behind thread.pin on threadDispatch.withLock before run.updated(failed) commits.
+              const settleFiber = yield* ctx.orchestrator
+                .dispatch({
+                  type: "thread.settle",
+                  commandId: CommandId.make("settle-before-failover"),
+                  threadId: ctx.threadId,
+                })
+                .pipe(Effect.forkChild({ startImmediately: true }));
+
+              const waitFailed = yield* ctx.orchestrator.streamDomainEvents.pipe(
+                Stream.filter(
+                  (event) =>
+                    event.type === "run.updated" &&
+                    event.threadId === ctx.threadId &&
+                    event.payload.id === ctx.runId &&
+                    event.payload.status === "failed",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+                Effect.forkScoped({ startImmediately: true }),
+              );
+              yield* Deferred.succeed(releaseFinalize, undefined);
+              yield* Fiber.join(waitFailed);
+              yield* Deferred.succeed(releasePin, undefined);
+              yield* Fiber.join(pinFiber);
+              yield* Fiber.join(settleFiber);
+              yield* ctx.worker.drain();
+
+              const after = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+              assert.equal(after.thread.settledOverride, "settled");
+              assert.equal(after.runs[0]?.status, "failed");
+            }).pipe(
+              Effect.ensuring(
+                Effect.all([
+                  Deferred.succeed(releaseFinalize, undefined).pipe(Effect.ignore),
+                  Deferred.succeed(releasePin, undefined).pipe(Effect.ignore),
+                ]),
+              ),
+            );
+          }),
+        );
+
+        // 2. Archived thread (`archivedAt !== null`): archive wins the thread lock ahead of failover.
+        yield* runIneligibleScenario("archived", (ctx) =>
+          Effect.gen(function* () {
+            const finalizeEntered = yield* Deferred.make<void>();
+            const releaseFinalize = yield* Deferred.make<void>();
+            const pinEntered = yield* Deferred.make<void>();
+            const releasePin = yield* Deferred.make<void>();
+            yield* Effect.gen(function* () {
+              ctx.armFinalizeGate(finalizeEntered, releaseFinalize);
+              yield* Deferred.succeed(ctx.releaseRun, undefined);
+              yield* Deferred.await(finalizeEntered);
+
+              ctx.armPinGate(pinEntered, releasePin);
+              const pinFiber = yield* ctx.orchestrator
+                .dispatch({
+                  type: "thread.pin",
+                  commandId: CommandId.make("pin-hold-archive"),
+                  threadId: ctx.threadId,
+                })
+                .pipe(Effect.forkChild({ startImmediately: true }));
+              yield* Deferred.await(pinEntered);
+
+              const archiveFiber = yield* ctx.orchestrator
+                .dispatch({
+                  type: "thread.archive",
+                  commandId: CommandId.make("archive-before-failover"),
+                  threadId: ctx.threadId,
+                })
+                .pipe(Effect.forkChild({ startImmediately: true }));
+
+              const waitFailed = yield* ctx.orchestrator.streamDomainEvents.pipe(
+                Stream.filter(
+                  (event) =>
+                    event.type === "run.updated" &&
+                    event.threadId === ctx.threadId &&
+                    event.payload.id === ctx.runId &&
+                    event.payload.status === "failed",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+                Effect.forkScoped({ startImmediately: true }),
+              );
+              yield* Deferred.succeed(releaseFinalize, undefined);
+              yield* Fiber.join(waitFailed);
+              yield* Deferred.succeed(releasePin, undefined);
+              yield* Fiber.join(pinFiber);
+              yield* Fiber.join(archiveFiber);
+              yield* ctx.worker.drain();
+
+              const after = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+              assert.isNotNull(after.thread.archivedAt);
+              assert.equal(after.runs[0]?.status, "failed");
+            }).pipe(
+              Effect.ensuring(
+                Effect.all([
+                  Deferred.succeed(releaseFinalize, undefined).pipe(Effect.ignore),
+                  Deferred.succeed(releasePin, undefined).pipe(Effect.ignore),
+                ]),
+              ),
+            );
+          }),
+        );
+
+        // 3. Interrupted run (`run_interrupt_request`): interrupt committed before run.updated(failed) commits.
+        yield* runIneligibleScenario("run-interrupt-request", (ctx) =>
+          Effect.gen(function* () {
+            const finalizeEntered = yield* Deferred.make<void>();
+            const releaseFinalize = yield* Deferred.make<void>();
+            yield* Effect.gen(function* () {
+              ctx.armFinalizeGate(finalizeEntered, releaseFinalize);
+              yield* Deferred.succeed(ctx.releaseRun, undefined);
+              yield* Deferred.await(finalizeEntered);
+
+              yield* ctx.orchestrator.dispatch({
+                type: "run.interrupt",
+                commandId: CommandId.make("interrupt-before-usage-limit"),
+                threadId: ctx.threadId,
+                runId: ctx.runId,
+                reason: "User interrupted turn",
+              });
+              const waitFailed = yield* ctx.orchestrator.streamDomainEvents.pipe(
+                Stream.filter(
+                  (event) =>
+                    event.type === "run.updated" &&
+                    event.threadId === ctx.threadId &&
+                    event.payload.id === ctx.runId &&
+                    event.payload.status === "failed",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+                Effect.forkScoped({ startImmediately: true }),
+              );
+              yield* Deferred.succeed(releaseFinalize, undefined);
+              yield* Fiber.join(waitFailed);
+              yield* ctx.worker.drain();
+
+              const after = yield* ctx.orchestrator.getThreadProjection(ctx.threadId);
+              assert.isTrue(after.turnItems.some((item) => item.type === "run_interrupt_request"));
+              assert.equal(after.runs[0]?.status, "failed");
+            }).pipe(
+              Effect.ensuring(Deferred.succeed(releaseFinalize, undefined).pipe(Effect.ignore)),
+            );
+          }),
+        );
+
+        // 4. Pending stop (`abortForPendingStop`): concurrent thread.stop aborts failover after entry.
+        yield* runIneligibleScenario("pending-stop", (ctx) =>
+          Effect.gen(function* () {
+            const failoverEntered = yield* Deferred.make<void>();
+            const releaseFailover = yield* Deferred.make<void>();
+            ctx.armFailoverGate(failoverEntered, releaseFailover);
+
+            yield* Deferred.succeed(ctx.releaseRun, undefined);
+            yield* Deferred.await(failoverEntered);
+            const stopFiber = yield* ctx.orchestrator
+              .dispatch({
+                type: "thread.stop",
+                commandId: CommandId.make("stop-during-failover"),
+                threadId: ctx.threadId,
+                reason: "User stopped during failover",
+              })
+              .pipe(Effect.forkChild({ startImmediately: true }));
+            yield* Deferred.succeed(releaseFailover, undefined);
+            yield* Fiber.join(stopFiber);
+            yield* ctx.worker.drain();
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "stale post-terminal run.updated(failed) from cohort disposal never re-records cooldown or poisons a healthy account",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* checkpointWorkspace("antigravity-stale-post-terminal-cooldown");
+        const agy1 = ProviderInstanceId.make("antigravity");
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-agy-stale-post-terminal-",
+        });
+        const configLayer = ServerConfig.layerTest(cwd, baseDir).pipe(
+          Layer.provideMerge(NodeServices.layer),
+          Layer.orDie,
+        );
+        const stateDir = yield* Effect.map(
+          ServerConfig.ServerConfig,
+          (config) => config.stateDir,
+        ).pipe(Effect.provide(configLayer));
+        const cooldownsFilePath = path.join(stateDir, "antigravity-quota-cooldowns.json");
+        const dbPath = path.join(stateDir, "stale-state.sqlite");
+        const makeDatabaseLayer = () =>
+          SqlitePersistence.layerFromPath(dbPath).pipe(
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          );
         const providers = [
           makeAntigravityProvider("antigravity", {
             displayName: "AGY-1",
-            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 100 }]),
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 10 }]),
           }),
           makeAntigravityProvider("antigravity_2", {
             displayName: "AGY-2",
-            usageLimits: makeLimits([{ id: "3p-5h", usedPercent: 15 }]),
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 100 }]),
           }),
         ];
-        const parentThreadId = ThreadId.make("thread:parent-r2-cf06-followups");
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(providers);
+        const parentThreadId = ThreadId.make("thread:stale-post-terminal-parent");
         const parentStarted = yield* Deferred.make<void>();
         const releaseParent = yield* Deferred.make<void>();
-        const queuedRun1Started = yield* Deferred.make<void>();
-        const releaseQueuedRun1 = yield* Deferred.make<void>();
-        const layer = makeIntegrationLayer({
-          name: "antigravity-r2-cf06-followups",
-          cwd,
-          providers,
-          recordedTurns,
-          outcomeFor: (instanceId, turn) => {
-            if (turn.threadId === parentThreadId) {
-              return {
-                behavior: "succeed",
-                assistantText: "Parent running.",
-                pause: { onStarted: parentStarted, release: releaseParent },
-              };
+        const childStarted = yield* Deferred.make<void>();
+        const releaseChild = yield* Deferred.make<void>();
+        const cooldownKey = AntigravityFailover.antigravityCooldownKey(agy1, "gemini-4-neon");
+        const recordCalls = yield* Ref.make(0);
+        const firstCooldownRecorded = yield* Deferred.make<void>();
+        const reactionDone = [
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+        ] as const;
+        const parentRunReactionCount = yield* Ref.make(0);
+        let parentRunId: RunId | undefined;
+        let firstCooldownEntry:
+          | {
+              readonly untilMs: number;
+              readonly recordedAtMs: number;
+              readonly accountEmail?: string;
             }
-            if (turn.message.text === "QUEUED_RUN1_CONTEXT") {
-              return {
-                behavior: "succeed",
-                assistantText: "Run 1 context stayed on AGY-1.",
-                pause: { onStarted: queuedRun1Started, release: releaseQueuedRun1 },
-              };
-            }
-            return instanceId === ProviderInstanceId.make("antigravity")
-              ? { behavior: "usage_limit" }
-              : { behavior: "succeed", assistantText: "Executed on AGY-2." };
-          },
-        });
+          | undefined;
+
+        const makeStaleLayer = (name: string) =>
+          makeIntegrationLayer({
+            name,
+            cwd,
+            providers,
+            providersRef,
+            databaseLayer: makeDatabaseLayer(),
+            serverConfigLayer: configLayer,
+            recordedTurns: [],
+            outcomeFor: (_instanceId, turn) =>
+              turn.threadId === parentThreadId
+                ? {
+                    behavior: "usage_limit",
+                    pause: { onStarted: parentStarted, release: releaseParent },
+                  }
+                : {
+                    behavior: "succeed",
+                    assistantText: "Child done.",
+                    pause: { onStarted: childStarted, release: releaseChild },
+                  },
+            wrapFailover: (inner) => ({
+              ...inner,
+              recordQuotaExhausted: (input) =>
+                Ref.update(recordCalls, (count) => count + 1).pipe(
+                  Effect.andThen(inner.recordQuotaExhausted(input)),
+                  Effect.ensuring(
+                    Deferred.succeed(firstCooldownRecorded, undefined).pipe(Effect.ignore),
+                  ),
+                ),
+            }),
+            wrapProjectionStore: (inner) => ({
+              ...inner,
+              getRunMessage: (threadId, runId) =>
+                inner.getRunMessage(threadId, runId).pipe(
+                  Effect.ensuring(
+                    Effect.gen(function* () {
+                      if (threadId !== parentThreadId || runId !== parentRunId) return;
+                      const index = yield* Ref.getAndUpdate(
+                        parentRunReactionCount,
+                        (count) => count + 1,
+                      );
+                      const deferred = reactionDone[index];
+                      if (deferred !== undefined) {
+                        yield* Deferred.succeed(deferred, undefined).pipe(Effect.ignore);
+                      }
+                    }),
+                  ),
+                ),
+            }),
+          });
 
         yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3563,14 +4720,11 @@ describe("Antigravity auto-failover integration", () => {
 
           yield* orchestrator.dispatch({
             type: "thread.create",
-            commandId: CommandId.make("create-parent-r2-cf06-followups"),
+            commandId: CommandId.make("create-stale-parent"),
             threadId: parentThreadId,
             projectId: PROJECT_ID,
-            title: "Parent R2-CF-06 followups",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
+            title: "Stale post-terminal parent",
+            modelSelection: { instanceId: agy1, model: "gemini-4-neon" },
             runtimeMode: "full-access",
             interactionMode: "default",
             branch: null,
@@ -3580,10 +4734,10 @@ describe("Antigravity auto-failover integration", () => {
           });
           yield* orchestrator.dispatch({
             type: "message.dispatch",
-            commandId: CommandId.make("start-parent-r2-cf06-followups"),
+            commandId: CommandId.make("start-stale-parent"),
             threadId: parentThreadId,
-            messageId: MessageId.make("message:parent-r2-cf06-followups"),
-            text: "Keep parent active.",
+            messageId: MessageId.make("message:stale-parent"),
+            text: "Start parent and delegate.",
             attachments: [],
             dispatchMode: { type: "start_immediately" },
             createdBy: "user",
@@ -3591,241 +4745,145 @@ describe("Antigravity auto-failover integration", () => {
           });
           yield* Deferred.await(parentStarted);
 
+          const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+          parentRunId = parentRun.id;
           const scope: McpInvocationScope = {
-            environmentId: EnvironmentId.make("environment:r2-cf06-followups"),
-            requestNamespace: "provider-session:r2-cf06-followups",
+            environmentId: EnvironmentId.make("environment:antigravity-stale-post-terminal"),
+            requestNamespace: "provider-session:antigravity-stale-post-terminal",
             thread: {
               threadId: parentThreadId,
-              providerSessionId: "provider-session:r2-cf06-followups",
-              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              providerSessionId: "provider-session:antigravity-stale-post-terminal",
+              providerInstanceId: agy1,
             },
             client: undefined,
             capabilities: new Set(["orchestration"]),
             issuedAt: 1,
           };
-
-          // 1. Idle pinned create_threads + t3_thread_send stays on antigravity.
-          const idleCreated = yield* mcp.createThreads(scope, {
-            threads: [
-              {
-                title: "Idle Pinned",
-                target: {
-                  providerInstanceId: ProviderInstanceId.make("antigravity"),
-                  model: "claude-opus-5-5",
-                },
-              },
-            ],
-            clientRequestId: "r2-cf06-idle-create",
+          yield* mcp.delegateTask(scope, {
+            target: { providerInstanceId: agy1, model: "gemini-4-neon" },
+            task: "Hold delegated cohort open on failed parent.",
+            mode: "async",
+            clientRequestId: "req-stale-child",
           });
-          const idleThreadId = idleCreated.threads[0]!.threadId;
-          const waitIdleFailed = yield* orchestrator.streamDomainEvents.pipe(
+          yield* Deferred.await(childStarted);
+
+          const waitParentFailed = yield* orchestrator.streamDomainEvents.pipe(
             Stream.filter(
               (event) =>
                 event.type === "run.updated" &&
-                event.threadId === idleThreadId &&
+                event.threadId === parentThreadId &&
+                event.payload.id === parentRun.id &&
                 event.payload.status === "failed",
             ),
             Stream.take(1),
             Stream.runDrain,
-            Effect.forkScoped,
+            Effect.forkScoped({ startImmediately: true }),
           );
-          yield* mcp.sendToThread(scope, {
-            threadId: idleThreadId,
-            message: "IDLE_PINNED_SEND",
-            clientRequestId: "r2-cf06-idle-send",
-          });
-          yield* Fiber.join(waitIdleFailed);
-          yield* worker.drain();
-          assert.deepEqual(
-            recordedTurns
-              .filter((turn) => turn.threadId === idleThreadId)
-              .map((turn) => turn.instanceId),
-            [ProviderInstanceId.make("antigravity")],
-          );
+          yield* Deferred.succeed(releaseParent, undefined);
+          yield* Fiber.join(waitParentFailed);
+          yield* Deferred.await(firstCooldownRecorded);
+          yield* Deferred.await(reactionDone[0]);
+          assert.equal(yield* Ref.get(recordCalls), 1);
+          const persistedAfterFirst = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+          firstCooldownEntry = persistedAfterFirst.entries[cooldownKey];
+          assert.isDefined(firstCooldownEntry);
+          assert.equal(firstCooldownEntry.recordedAtMs, NOW);
+          assert.isAtMost(firstCooldownEntry.untilMs, NOW + 7 * 24 * 60 * 60 * 1_000);
 
-          // 2. Idle thread created with antigravityFailoverPinned (matching t3_thread_launch) + sendToThread.
-          const launchedThreadId = ThreadId.make("thread:r2-cf06-launched");
+          // Same-tick post-terminal cohort disposal (`thread.stop`) re-emits `run.updated(failed)`
+          // at the same timestamp; deduplication must prevent a second `recordQuotaExhausted`.
+          const waitStopPostTerminal = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.threadId === parentThreadId &&
+                event.payload.id === parentRun.id &&
+                event.payload.status === "failed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
           yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("create-r2-cf06-launched"),
-            threadId: launchedThreadId,
-            projectId: PROJECT_ID,
-            title: "Launched Pinned",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            antigravityFailoverPinned: true,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "agent",
-            creationSource: "mcp",
+            type: "thread.stop",
+            commandId: CommandId.make("stop-stale-same-tick"),
+            threadId: parentThreadId,
+            reason: "Stop parent thread on same tick",
           });
-          const waitLaunchedFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === launchedThreadId &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped,
-          );
-          yield* mcp.sendToThread(scope, {
-            threadId: launchedThreadId,
-            message: "LAUNCHED_PINNED_SEND",
-            clientRequestId: "r2-cf06-launched-send",
-          });
-          yield* Fiber.join(waitLaunchedFailed);
+          yield* Fiber.join(waitStopPostTerminal);
+          yield* Deferred.await(reactionDone[1]);
+          yield* Deferred.succeed(releaseChild, undefined);
           yield* worker.drain();
-          assert.deepEqual(
-            recordedTurns
-              .filter((turn) => turn.threadId === launchedThreadId)
-              .map((turn) => turn.instanceId),
-            [ProviderInstanceId.make("antigravity")],
-          );
-
-          // 3. Re-pin via provider.switch (matching t3_thread_configure), verify pinned send,
-          //    then unpin via thread.model-selection.set without antigravityFailoverPinned and verify failover resumes.
-          yield* orchestrator.dispatch({
-            type: "provider.switch",
-            commandId: CommandId.make("configure-pin-r2-cf06"),
-            threadId: idleThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            antigravityFailoverPinned: true,
-          });
-          const waitPostConfigureFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === idleThreadId &&
-                event.payload.ordinal === 2 &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped,
-          );
-          yield* mcp.sendToThread(scope, {
-            threadId: idleThreadId,
-            message: "POST_CONFIGURE_PINNED_SEND",
-            clientRequestId: "r2-cf06-post-configure-send",
-          });
-          yield* Fiber.join(waitPostConfigureFailed);
-          yield* worker.drain();
-          assert.deepEqual(
-            recordedTurns
-              .filter((turn) => turn.threadId === idleThreadId)
-              .map((turn) => turn.instanceId),
-            [ProviderInstanceId.make("antigravity"), ProviderInstanceId.make("antigravity")],
-          );
-
-          // Unpin cleanly via thread.model-selection.set without antigravityFailoverPinned.
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("unpin-r2-cf06"),
-            threadId: idleThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-          });
-          const afterUnpin = yield* orchestrator.getThreadProjection(idleThreadId);
-          assert.notEqual(afterUnpin.thread.antigravityFailoverPinned, true);
-          const waitUnpinnedCompleted = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === idleThreadId &&
-                event.payload.ordinal === 3 &&
-                event.payload.status === "completed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped,
-          );
-          yield* mcp.sendToThread(scope, {
-            threadId: idleThreadId,
-            message: "POST_UNPIN_SEND",
-            clientRequestId: "r2-cf06-post-unpin-send",
-          });
-          yield* Fiber.join(waitUnpinnedCompleted);
-          const afterUnpinnedSend = yield* orchestrator.getThreadProjection(idleThreadId);
-          assert.equal(
-            afterUnpinnedSend.runs[2]?.providerInstanceId,
-            ProviderInstanceId.make("antigravity_2"),
-          );
-
-          // 4. Queued follow-up promotion on a pinned thread stays on antigravity with no ContextHandoff to AGY-2.
-          const queuedCreated = yield* mcp.createThreads(scope, {
-            threads: [
-              {
-                title: "Queued Pinned",
-                prompt: "QUEUED_RUN1_CONTEXT",
-                target: {
-                  providerInstanceId: ProviderInstanceId.make("antigravity"),
-                  model: "claude-opus-5-5",
-                },
-              },
-            ],
-            clientRequestId: "r2-cf06-queued-create",
-          });
-          const queuedThreadId = queuedCreated.threads[0]!.threadId;
-          yield* Deferred.await(queuedRun1Started);
-          yield* mcp.sendToThread(scope, {
-            threadId: queuedThreadId,
-            message: "QUEUED_FOLLOWUP_RUN2",
-            mode: "queue",
-            clientRequestId: "r2-cf06-queued-run2",
-          });
-          const waitQueuedRun2Failed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === queuedThreadId &&
-                event.payload.ordinal === 2 &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped,
-          );
-          yield* Deferred.succeed(releaseQueuedRun1, undefined);
-          yield* Fiber.join(waitQueuedRun2Failed);
-          yield* worker.drain();
-
-          const queuedProjection = yield* orchestrator.getThreadProjection(queuedThreadId);
-          assert.equal(
-            queuedProjection.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-          assert.equal(
-            queuedProjection.runs[1]?.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-          assert.equal(queuedProjection.contextHandoffs.length, 0);
-          assert.deepEqual(
-            recordedTurns
-              .filter((turn) => turn.threadId === queuedThreadId)
-              .map((turn) => turn.instanceId),
-            [ProviderInstanceId.make("antigravity"), ProviderInstanceId.make("antigravity")],
-          );
+          assert.equal(yield* Ref.get(recordCalls), 1);
         }).pipe(
           Effect.ensuring(
             Effect.all([
               Deferred.succeed(releaseParent, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseQueuedRun1, undefined).pipe(Effect.ignore),
+              Deferred.succeed(releaseChild, undefined).pipe(Effect.ignore),
             ]),
           ),
-          Effect.provide(layer),
+          Effect.provide(makeStaleLayer("antigravity-stale-post-terminal-1")),
         );
-      }),
+
+        // Simulated restart (empty in-memory dedup set) 8 days later after the 7d-clamped cooldown expired:
+        // `thread.delete` re-emits `run.updated(failed)` with a later `occurredAt` and must NOT
+        // re-record cooldown or poison the now-healthy AGY-1 account.
+        yield* TestClock.adjust("8 days");
+        yield* Ref.set(providersRef, [
+          makeAntigravityProvider("antigravity", {
+            displayName: "AGY-1",
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 10 }]),
+          }),
+          makeAntigravityProvider("antigravity_2", {
+            displayName: "AGY-2",
+            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 0 }]),
+          }),
+        ]);
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+
+          assert.isNull(
+            yield* failover.preflightSelection({
+              projectId: PROJECT_ID,
+              selection: { instanceId: agy1, model: "gemini-4-neon" },
+            }),
+          );
+
+          const waitDeletePostTerminal = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.threadId === parentThreadId &&
+                event.payload.id === parentRunId &&
+                event.payload.status === "failed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* orchestrator.dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make("delete-stale-after-restart"),
+            threadId: parentThreadId,
+          });
+          yield* Fiber.join(waitDeletePostTerminal);
+          yield* Deferred.await(reactionDone[2]);
+          yield* worker.drain();
+
+          assert.equal(yield* Ref.get(recordCalls), 1);
+          assert.isNull(
+            yield* failover.preflightSelection({
+              projectId: PROJECT_ID,
+              selection: { instanceId: agy1, model: "gemini-4-neon" },
+            }),
+          );
+          const persisted = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+          assert.deepEqual(persisted.entries[cooldownKey], firstCooldownEntry);
+        }).pipe(Effect.provide(makeStaleLayer("antigravity-stale-post-terminal-2")));
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
@@ -4360,940 +5418,6 @@ describe("Antigravity auto-failover integration", () => {
   );
 
   it.effect(
-    "R2-CF-06 review regressions: thread shell pin visibility, unpinned delegate_task from pinned parent, steering pin sync, and queued pin handoff",
-    () =>
-      Effect.gen(function* () {
-        yield* TestClock.setTime(NOW);
-        const cwd = yield* checkpointWorkspace("antigravity-r2-cf06-review");
-        const recordedTurns: Array<{
-          readonly instanceId: ProviderInstanceId;
-          readonly threadId: ThreadId;
-          readonly text: string;
-          readonly model: string;
-        }> = [];
-        const providers = [
-          makeAntigravityProvider("antigravity", {
-            displayName: "AGY-1",
-            usageLimits: makeLimits([
-              { id: "gemini-5h", usedPercent: 90 },
-              { id: "3p-5h", usedPercent: 90 },
-            ]),
-          }),
-          makeAntigravityProvider("antigravity_2", {
-            displayName: "AGY-2",
-            usageLimits: makeLimits([
-              { id: "gemini-5h", usedPercent: 10 },
-              { id: "3p-5h", usedPercent: 10 },
-            ]),
-          }),
-        ];
-        const parentThreadId = ThreadId.make("thread:r2-cf06-review-parent");
-        const steerThreadId = ThreadId.make("thread:r2-cf06-review-steer");
-        const queueSwitchThreadId = ThreadId.make("thread:r2-cf06-review-queue");
-        const parentStarted = yield* Deferred.make<void>();
-        const releaseParent = yield* Deferred.make<void>();
-        const steerRun1Started = yield* Deferred.make<void>();
-        const releaseSteerRun1 = yield* Deferred.make<void>();
-        const steerPinnedStarted = yield* Deferred.make<void>();
-        const releaseSteerPinned = yield* Deferred.make<void>();
-        const queueRun1Started = yield* Deferred.make<void>();
-        const releaseQueueRun1 = yield* Deferred.make<void>();
-
-        const layer = makeIntegrationLayer({
-          name: "antigravity-r2-cf06-review",
-          cwd,
-          providers,
-          recordedTurns,
-          runContinuationWorker: true,
-          outcomeFor: (instanceId, turn) => {
-            if (turn.threadId === parentThreadId) {
-              return {
-                behavior: "succeed",
-                assistantText: "Pinned parent active.",
-                pause: { onStarted: parentStarted, release: releaseParent },
-              };
-            }
-            if (turn.message.text === "STEER_INITIAL_UNPINNED") {
-              return {
-                behavior: "succeed",
-                assistantText: "Steer initial running.",
-                pause: { onStarted: steerRun1Started, release: releaseSteerRun1 },
-              };
-            }
-            if (turn.message.text === "STEER_PINNED_ACTIVE") {
-              return {
-                behavior: "succeed",
-                assistantText: "Steer pinned active.",
-                pause: { onStarted: steerPinnedStarted, release: releaseSteerPinned },
-              };
-            }
-            if (turn.message.text === "QUEUE_RUN1_PINNED") {
-              return {
-                behavior: "succeed",
-                assistantText: "Queue run 1 pinned.",
-                pause: { onStarted: queueRun1Started, release: releaseQueueRun1 },
-              };
-            }
-            return instanceId === ProviderInstanceId.make("antigravity")
-              ? { behavior: "usage_limit" }
-              : { behavior: "succeed", assistantText: "SUCCEEDED_ON_AGY2" };
-          },
-        });
-
-        yield* Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
-          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
-          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-
-          // 1. Pinned parent exposes antigravityFailoverPinned in getThreadShell, while an
-          //    unpinned delegate_task from it does NOT inherit the pin and fails over to AGY-2.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("create-r2-cf06-review-parent"),
-            threadId: parentThreadId,
-            projectId: PROJECT_ID,
-            title: "Pinned Parent",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            antigravityFailoverPinned: true,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const parentShell = yield* orchestrator.getThreadShell(parentThreadId);
-          assert.equal(parentShell?.antigravityFailoverPinned, true);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("start-r2-cf06-review-parent"),
-            threadId: parentThreadId,
-            messageId: MessageId.make("message:r2-cf06-review-parent"),
-            text: "Keep pinned parent active.",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(parentStarted);
-
-          const scope: McpInvocationScope = {
-            environmentId: EnvironmentId.make("environment:r2-cf06-review"),
-            requestNamespace: "provider-session:r2-cf06-review",
-            thread: {
-              threadId: parentThreadId,
-              providerSessionId: "provider-session:r2-cf06-review",
-              providerInstanceId: ProviderInstanceId.make("antigravity"),
-            },
-            client: undefined,
-            capabilities: new Set(["orchestration"]),
-            issuedAt: 1,
-          };
-
-          const unpinnedChild = yield* mcp.delegateTask(scope, {
-            task: "Unpinned child from pinned parent.",
-            mode: "wait",
-            timeoutMs: 10_000,
-            clientRequestId: "r2-cf06-review-unpinned-child",
-          });
-          assert.equal(unpinnedChild.status, "completed");
-          assert.equal(unpinnedChild.providerInstanceId, ProviderInstanceId.make("antigravity_2"));
-          assert.include(unpinnedChild.summary ?? "", "SUCCEEDED_ON_AGY2");
-          const childProjection = yield* orchestrator.getThreadProjection(
-            unpinnedChild.childThreadId!,
-          );
-          assert.notEqual(childProjection.thread.antigravityFailoverPinned, true);
-          assert.notEqual(childProjection.runs[0]?.antigravityFailoverPinned, true);
-
-          // 2. Steering/restarting an active unpinned run on AGY-2 with an explicit pinned
-          //    selection sets antigravityFailoverPinned on both thread and restartedRun, keeping
-          //    it on AGY-1 without failover.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("create-r2-cf06-review-steer"),
-            threadId: steerThreadId,
-            projectId: PROJECT_ID,
-            title: "Steer Pin Thread",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity_2"),
-              model: "claude-opus-5-5",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const waitSteerRun1Running = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "provider-turn.updated" &&
-                event.threadId === steerThreadId &&
-                event.payload.status === "running",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("start-r2-cf06-review-steer-1"),
-            threadId: steerThreadId,
-            messageId: MessageId.make("message:r2-cf06-review-steer-1"),
-            text: "STEER_INITIAL_UNPINNED",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(steerRun1Started);
-          yield* Fiber.join(waitSteerRun1Running);
-
-          const steerTargetRun1Id = (yield* orchestrator.getThreadProjection(steerThreadId))
-            .runs[0]!.id;
-          const waitSteerFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === steerThreadId &&
-                event.payload.id === steerTargetRun1Id &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("pin-steer-r2-cf06-review-steer"),
-            threadId: steerThreadId,
-            messageId: MessageId.make("message:r2-cf06-review-steer-pin"),
-            text: "STEER_WITH_EXPLICIT_PIN",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            antigravityFailoverPinned: true,
-            dispatchMode: { type: "restart_active", targetRunId: steerTargetRun1Id },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.succeed(releaseSteerRun1, undefined);
-          yield* Fiber.join(waitSteerFailed);
-          yield* worker.drain();
-          const afterPinnedSteer = yield* orchestrator.getThreadProjection(steerThreadId);
-          assert.equal(afterPinnedSteer.thread.antigravityFailoverPinned, true);
-          assert.equal(afterPinnedSteer.runs[0]?.antigravityFailoverPinned, true);
-          assert.equal(
-            afterPinnedSteer.runs[0]?.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-
-          // Steering a pinned active run without modelSelection preserves the pin, while steering
-          // with a new unpinned modelSelection clears the pin on both thread and restartedRun.
-          const waitSteerPinnedRunning = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "provider-turn.updated" &&
-                event.threadId === steerThreadId &&
-                event.payload.status === "running",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("start-r2-cf06-review-steer-pinned"),
-            threadId: steerThreadId,
-            messageId: MessageId.make("message:r2-cf06-review-steer-pinned"),
-            text: "STEER_PINNED_ACTIVE",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(steerPinnedStarted);
-          yield* Fiber.join(waitSteerPinnedRunning);
-          const pinnedSteerTargetRunId = (yield* orchestrator.getThreadProjection(steerThreadId))
-            .runs[1]!.id;
-          const waitUnpinnedSteerCompleted = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === steerThreadId &&
-                event.payload.id === pinnedSteerTargetRunId &&
-                event.payload.status === "completed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("unpin-steer-r2-cf06-review"),
-            threadId: steerThreadId,
-            messageId: MessageId.make("message:r2-cf06-review-unpin-steer"),
-            text: "STEER_UNPIN_SWITCH",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            dispatchMode: { type: "restart_active", targetRunId: pinnedSteerTargetRunId },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.succeed(releaseSteerPinned, undefined);
-          yield* Fiber.join(waitUnpinnedSteerCompleted);
-          const afterUnpinnedSteer = yield* orchestrator.getThreadProjection(steerThreadId);
-          assert.notEqual(afterUnpinnedSteer.thread.antigravityFailoverPinned, true);
-          assert.notEqual(afterUnpinnedSteer.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(
-            afterUnpinnedSteer.runs[1]?.providerInstanceId,
-            ProviderInstanceId.make("antigravity_2"),
-          );
-
-          // 3. Queuing an unpinned switch behind a pinned active run clears the thread pin when
-          //    the queued run starts so preflight/reactive failover applies cleanly to Run 2.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("create-r2-cf06-review-queue"),
-            threadId: queueSwitchThreadId,
-            projectId: PROJECT_ID,
-            title: "Queue Unpin Switch",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            antigravityFailoverPinned: true,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("start-r2-cf06-review-queue-1"),
-            threadId: queueSwitchThreadId,
-            messageId: MessageId.make("message:r2-cf06-review-queue-1"),
-            text: "QUEUE_RUN1_PINNED",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(queueRun1Started);
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("queue-r2-cf06-review-unpin-2"),
-            threadId: queueSwitchThreadId,
-            messageId: MessageId.make("message:r2-cf06-review-queue-2"),
-            text: "QUEUE_RUN2_UNPINNED",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: false,
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const waitQueuedRun2Completed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === queueSwitchThreadId &&
-                event.payload.ordinal === 2 &&
-                event.payload.status === "completed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* Deferred.succeed(releaseQueueRun1, undefined);
-          yield* Fiber.join(waitQueuedRun2Completed);
-          const afterQueueSwitch = yield* orchestrator.getThreadProjection(queueSwitchThreadId);
-          assert.notEqual(afterQueueSwitch.thread.antigravityFailoverPinned, true);
-          assert.notEqual(afterQueueSwitch.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(
-            afterQueueSwitch.runs[1]?.providerInstanceId,
-            ProviderInstanceId.make("antigravity_2"),
-          );
-          const queueShell = yield* orchestrator.getThreadShell(queueSwitchThreadId);
-          assert.notEqual(queueShell?.antigravityFailoverPinned, true);
-        }).pipe(
-          Effect.ensuring(
-            Effect.all([
-              Deferred.succeed(releaseParent, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseSteerRun1, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseSteerPinned, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseQueueRun1, undefined).pipe(Effect.ignore),
-            ]),
-          ),
-          Effect.provide(layer),
-        );
-      }),
-  );
-
-  it.effect(
-    "R3-CF-08: queued-message.promote-to-steer and deliverDeferredSteers preserve persisted antigravityFailoverPinned while explicit unpin still unpins",
-    () =>
-      Effect.gen(function* () {
-        yield* TestClock.setTime(NOW);
-        const cwd = yield* checkpointWorkspace("antigravity-r3-cf08-pin-preserve");
-        const recordedTurns: Array<{
-          readonly instanceId: ProviderInstanceId;
-          readonly threadId: ThreadId;
-          readonly text: string;
-          readonly model: string;
-        }> = [];
-        const providers = [
-          makeAntigravityProvider("antigravity", {
-            displayName: "AGY-1",
-            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 10 }]),
-          }),
-          makeAntigravityProvider("antigravity_2", {
-            displayName: "AGY-2",
-            usageLimits: makeLimits([{ id: "gemini-5h", usedPercent: 10 }]),
-          }),
-        ];
-
-        const pathAThreadId = ThreadId.make("thread:r3-cf08-path-a");
-        const pathAPlainThreadId = ThreadId.make("thread:r3-cf08-path-a-plain");
-        const pathBThreadId = ThreadId.make("thread:r3-cf08-path-b");
-        const unpinThreadId = ThreadId.make("thread:r3-cf08-explicit-unpin");
-
-        const pathARun1Started = yield* Deferred.make<void>();
-        const releasePathARun1 = yield* Deferred.make<void>();
-        const pathAPlainRun1Started = yield* Deferred.make<void>();
-        const releasePathAPlainRun1 = yield* Deferred.make<void>();
-        const pathBRun1BeforeRunning = yield* Deferred.make<void>();
-        const releasePathBRun1Running = yield* Deferred.make<void>();
-        const pathBRun1Started = yield* Deferred.make<void>();
-        const releasePathBRun1 = yield* Deferred.make<void>();
-        const unpinRun1BeforeRunning = yield* Deferred.make<void>();
-        const releaseUnpinRun1Running = yield* Deferred.make<void>();
-        const unpinRun1Started = yield* Deferred.make<void>();
-        const releaseUnpinRun1 = yield* Deferred.make<void>();
-
-        const layer = makeIntegrationLayer({
-          name: "antigravity-r3-cf08",
-          cwd,
-          providers,
-          recordedTurns,
-          outcomeFor: (instanceId, turn) => {
-            if (turn.message.text === "PATH_A_INITIAL_RUN") {
-              return {
-                behavior: "succeed",
-                assistantText: "PATH_A_SENSITIVE_CONTEXT",
-                pause: { onStarted: pathARun1Started, release: releasePathARun1 },
-              };
-            }
-            if (turn.message.text === "PATH_A_PLAIN_INITIAL_RUN") {
-              return {
-                behavior: "succeed",
-                assistantText: "PATH_A_PLAIN_SENSITIVE_CONTEXT",
-                pause: { onStarted: pathAPlainRun1Started, release: releasePathAPlainRun1 },
-              };
-            }
-            if (turn.message.text === "PATH_B_STARTING_RUN") {
-              return {
-                behavior: "succeed",
-                assistantText: "PATH_B_SENSITIVE_CONTEXT",
-                pauseBeforeRunning: {
-                  onBeforeRunning: pathBRun1BeforeRunning,
-                  releaseRunning: releasePathBRun1Running,
-                },
-                pause: { onStarted: pathBRun1Started, release: releasePathBRun1 },
-              };
-            }
-            if (turn.message.text === "UNPIN_STARTING_RUN") {
-              return {
-                behavior: "succeed",
-                assistantText: "UNPIN_INITIAL_CONTEXT",
-                pauseBeforeRunning: {
-                  onBeforeRunning: unpinRun1BeforeRunning,
-                  releaseRunning: releaseUnpinRun1Running,
-                },
-                pause: { onStarted: unpinRun1Started, release: releaseUnpinRun1 },
-              };
-            }
-            return instanceId === ProviderInstanceId.make("antigravity")
-              ? { behavior: "usage_limit" }
-              : { behavior: "succeed", assistantText: "FAILOVER_TO_AGY2" };
-          },
-        });
-
-        yield* Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
-          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-
-          // Path A: queued followsThreadSelection scheduled message promoted to steer after pin.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r3-cf08-a-create"),
-            threadId: pathAThreadId,
-            projectId: PROJECT_ID,
-            title: "R3-CF-08 Path A",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const waitPathARunning = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "provider-turn.updated" &&
-                event.threadId === pathAThreadId &&
-                event.payload.status === "running",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r3-cf08-a-run1"),
-            threadId: pathAThreadId,
-            messageId: MessageId.make("message:r3-cf08-a-1"),
-            text: "PATH_A_INITIAL_RUN",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(pathARun1Started);
-          yield* Fiber.join(waitPathARunning);
-
-          // Queue a bound scheduled task (followsThreadSelection: true) before pinning.
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r3-cf08-a-sched"),
-            threadId: pathAThreadId,
-            messageId: MessageId.make("message:r3-cf08-a-sched"),
-            text: "PATH_A_SCHEDULED_PROMPT",
-            attachments: [],
-            scheduledTaskId: ScheduledTaskId.make("scheduled-task:r3-cf08-a"),
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "agent",
-            creationSource: "server",
-          });
-          const pathABeforePin = yield* orchestrator.getThreadProjection(pathAThreadId);
-          const pathATargetRunId = pathABeforePin.runs[0]!.id;
-          const pathAQueuedRunId = pathABeforePin.runs[1]!.id;
-          assert.isTrue(
-            pathABeforePin.messages.find(
-              (msg) => msg.id === MessageId.make("message:r3-cf08-a-sched"),
-            )?.followsThreadSelection,
-          );
-
-          // Pin the thread to antigravity.
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r3-cf08-a-pin"),
-            threadId: pathAThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-
-          const waitPathAFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === pathAThreadId &&
-                event.payload.id === pathATargetRunId &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "queued-message.promote-to-steer",
-            commandId: CommandId.make("r3-cf08-a-promote"),
-            threadId: pathAThreadId,
-            queuedRunId: pathAQueuedRunId,
-            targetRunId: pathATargetRunId,
-          });
-          yield* Deferred.succeed(releasePathARun1, undefined);
-          yield* Fiber.join(waitPathAFailed);
-          yield* worker.drain();
-
-          const pathAFinal = yield* orchestrator.getThreadProjection(pathAThreadId);
-          assert.equal(pathAFinal.thread.antigravityFailoverPinned, true);
-          assert.equal(pathAFinal.runs[0]?.antigravityFailoverPinned, true);
-          assert.equal(
-            pathAFinal.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-          assert.equal(pathAFinal.runs[0]?.status, "failed");
-          assert.equal(pathAFinal.contextHandoffs.length, 0);
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === pathAThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          // Path A2: plain user queued message (followsThreadSelection: false, steerWhenReadyRunId: undefined)
-          // promoted to steer while Run 1 is running after thread pin preserves antigravityFailoverPinned.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r3-cf08-a2-create"),
-            threadId: pathAPlainThreadId,
-            projectId: PROJECT_ID,
-            title: "R3-CF-08 Path A2 Plain Queue",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const waitPathAPlainRunning = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "provider-turn.updated" &&
-                event.threadId === pathAPlainThreadId &&
-                event.payload.status === "running",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r3-cf08-a2-run1"),
-            threadId: pathAPlainThreadId,
-            messageId: MessageId.make("message:r3-cf08-a2-1"),
-            text: "PATH_A_PLAIN_INITIAL_RUN",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(pathAPlainRun1Started);
-          yield* Fiber.join(waitPathAPlainRunning);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r3-cf08-a2-queue"),
-            threadId: pathAPlainThreadId,
-            messageId: MessageId.make("message:r3-cf08-a2-queued"),
-            text: "PATH_A_PLAIN_QUEUED_PROMPT",
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const pathAPlainBeforePin = yield* orchestrator.getThreadProjection(pathAPlainThreadId);
-          const pathAPlainTargetRunId = pathAPlainBeforePin.runs[0]!.id;
-          const pathAPlainQueuedRunId = pathAPlainBeforePin.runs[1]!.id;
-          assert.isUndefined(pathAPlainBeforePin.runs[1]?.steerWhenReadyRunId);
-          assert.isUndefined(pathAPlainBeforePin.runs[1]?.antigravityFailoverPinned);
-
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r3-cf08-a2-pin"),
-            threadId: pathAPlainThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-
-          const waitPathAPlainFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === pathAPlainThreadId &&
-                event.payload.id === pathAPlainTargetRunId &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "queued-message.promote-to-steer",
-            commandId: CommandId.make("r3-cf08-a2-promote"),
-            threadId: pathAPlainThreadId,
-            queuedRunId: pathAPlainQueuedRunId,
-            targetRunId: pathAPlainTargetRunId,
-          });
-          yield* Deferred.succeed(releasePathAPlainRun1, undefined);
-          yield* Fiber.join(waitPathAPlainFailed);
-          yield* worker.drain();
-
-          const pathAPlainFinal = yield* orchestrator.getThreadProjection(pathAPlainThreadId);
-          assert.equal(pathAPlainFinal.thread.antigravityFailoverPinned, true);
-          assert.equal(pathAPlainFinal.runs[0]?.antigravityFailoverPinned, true);
-          assert.equal(
-            pathAPlainFinal.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-          assert.equal(pathAPlainFinal.runs[0]?.status, "failed");
-          assert.equal(pathAPlainFinal.contextHandoffs.length, 0);
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === pathAPlainThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          // Path B: deferred steer queued before provider_turn.updated(running) + pin + deliverDeferredSteers.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r3-cf08-b-create"),
-            threadId: pathBThreadId,
-            projectId: PROJECT_ID,
-            title: "R3-CF-08 Path B",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r3-cf08-b-run1"),
-            threadId: pathBThreadId,
-            messageId: MessageId.make("message:r3-cf08-b-1"),
-            text: "PATH_B_STARTING_RUN",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(pathBRun1BeforeRunning);
-
-          // Dispatch steer while Run 1 has no running provider turn -> queued with steerWhenReadyRunId.
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r3-cf08-b-deferred-steer"),
-            threadId: pathBThreadId,
-            messageId: MessageId.make("message:r3-cf08-b-steer"),
-            text: "PATH_B_DEFERRED_STEER_PROMPT",
-            attachments: [],
-            deliveryIntent: "steer",
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const pathBQueued = yield* orchestrator.getThreadProjection(pathBThreadId);
-          assert.equal(pathBQueued.runs[1]?.status, "queued");
-          assert.equal(pathBQueued.runs[1]?.steerWhenReadyRunId, pathBQueued.runs[0]!.id);
-          assert.isUndefined(pathBQueued.runs[1]?.antigravityFailoverPinned);
-
-          // Pin the thread on the same instance before provider_turn.updated(running) arrives.
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r3-cf08-b-pin"),
-            threadId: pathBThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-
-          const waitPathBSteerPromoted = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === pathBThreadId &&
-                event.payload.id === pathBQueued.runs[1]!.id &&
-                event.payload.status === "cancelled",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          const waitPathBFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === pathBThreadId &&
-                event.payload.id === pathBQueued.runs[0]!.id &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          // Release provider_turn.updated(running) and await deliverDeferredSteers promotion before releasing Run 1.
-          yield* Deferred.succeed(releasePathBRun1Running, undefined);
-          yield* Deferred.await(pathBRun1Started);
-          yield* Fiber.join(waitPathBSteerPromoted);
-          yield* Deferred.succeed(releasePathBRun1, undefined);
-          yield* Fiber.join(waitPathBFailed);
-          yield* worker.drain();
-
-          const pathBFinal = yield* orchestrator.getThreadProjection(pathBThreadId);
-          assert.equal(pathBFinal.thread.antigravityFailoverPinned, true);
-          assert.equal(pathBFinal.runs[0]?.antigravityFailoverPinned, true);
-          assert.equal(
-            pathBFinal.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-          assert.equal(pathBFinal.runs[0]?.status, "failed");
-          assert.equal(pathBFinal.contextHandoffs.length, 0);
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === pathBThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          // Control: deferred steer with explicit antigravityFailoverPinned: false still unpins and fails over.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r3-cf08-unpin-create"),
-            threadId: unpinThreadId,
-            projectId: PROJECT_ID,
-            title: "R3-CF-08 Explicit Unpin Control",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r3-cf08-unpin-run1"),
-            threadId: unpinThreadId,
-            messageId: MessageId.make("message:r3-cf08-unpin-1"),
-            text: "UNPIN_STARTING_RUN",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(unpinRun1BeforeRunning);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r3-cf08-unpin-steer"),
-            threadId: unpinThreadId,
-            messageId: MessageId.make("message:r3-cf08-unpin-steer"),
-            text: "EXPLICIT_UNPIN_DEFERRED_STEER",
-            attachments: [],
-            antigravityFailoverPinned: false,
-            deliveryIntent: "steer",
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const unpinQueued = yield* orchestrator.getThreadProjection(unpinThreadId);
-          assert.equal(unpinQueued.runs[1]?.status, "queued");
-          assert.equal(unpinQueued.runs[1]?.steerWhenReadyRunId, unpinQueued.runs[0]!.id);
-          assert.equal(unpinQueued.runs[1]?.antigravityFailoverPinned, false);
-
-          const waitUnpinSteerPromoted = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === unpinThreadId &&
-                event.payload.id === unpinQueued.runs[1]!.id &&
-                event.payload.status === "cancelled",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          const waitUnpinCompleted = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === unpinThreadId &&
-                event.payload.id === unpinQueued.runs[0]!.id &&
-                event.payload.status === "completed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* Deferred.succeed(releaseUnpinRun1Running, undefined);
-          yield* Deferred.await(unpinRun1Started);
-          yield* Fiber.join(waitUnpinSteerPromoted);
-          yield* Deferred.succeed(releaseUnpinRun1, undefined);
-          yield* Fiber.join(waitUnpinCompleted);
-          yield* worker.drain();
-
-          const unpinFinal = yield* orchestrator.getThreadProjection(unpinThreadId);
-          assert.notEqual(unpinFinal.thread.antigravityFailoverPinned, true);
-          assert.notEqual(unpinFinal.runs[0]?.antigravityFailoverPinned, true);
-          assert.equal(
-            unpinFinal.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity_2"),
-          );
-          assert.equal(unpinFinal.runs[0]?.status, "completed");
-        }).pipe(
-          Effect.ensuring(
-            Effect.all([
-              Deferred.succeed(releasePathARun1, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releasePathAPlainRun1, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releasePathBRun1Running, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releasePathBRun1, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseUnpinRun1Running, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseUnpinRun1, undefined).pipe(Effect.ignore),
-            ]),
-          ),
-          Effect.provide(layer),
-        );
-      }),
-  );
-
-  it.effect(
     "R3-CF-07: post-selection pre-commit sibling cooldown keeps inspectAntigravityFailoverState pending while still allowing pre-commit thread.stop",
     () =>
       Effect.gen(function* () {
@@ -5622,1159 +5746,6 @@ describe("Antigravity auto-failover integration", () => {
               Deferred.succeed(releaseParent, undefined).pipe(Effect.ignore),
               Deferred.succeed(releaseHandoffWindow, undefined).pipe(Effect.ignore),
               Deferred.succeed(releaseStopHandoffWindow, undefined).pipe(Effect.ignore),
-            ]),
-          ),
-          Effect.provide(layer),
-        );
-      }),
-  );
-
-  it.effect(
-    "R3-CF-17: RestartContinuation preserves antigravityFailoverPinned on same-instance different-model pins (pre-restart in-flight, post-restart, defense-in-depth, and unpinned control)",
-    () =>
-      Effect.gen(function* () {
-        yield* TestClock.setTime(NOW);
-        const cwd = yield* checkpointWorkspace("antigravity-r3-cf17-restart-pin");
-        const recordedTurns: Array<{
-          readonly instanceId: ProviderInstanceId;
-          readonly threadId: ThreadId;
-          readonly text: string;
-          readonly model: string;
-        }> = [];
-        const providers = [
-          makeAntigravityProvider("antigravity", {
-            displayName: "AGY-1",
-            usageLimits: makeLimits([
-              { id: "gemini-5h", usedPercent: 10 },
-              { id: "3p-5h", usedPercent: 10 },
-            ]),
-          }),
-          makeAntigravityProvider("antigravity_2", {
-            displayName: "AGY-2",
-            usageLimits: makeLimits([
-              { id: "gemini-5h", usedPercent: 10 },
-              { id: "3p-5h", usedPercent: 10 },
-            ]),
-          }),
-        ];
-
-        const postRestartThreadId = ThreadId.make("thread:r3-cf17-post-restart");
-        const inflightPinThreadId = ThreadId.make("thread:r3-cf17-inflight-pin");
-        const unpinnedControlThreadId = ThreadId.make("thread:r3-cf17-unpinned-control");
-        const defenseThreadId = ThreadId.make("thread:r3-cf17-defense-in-depth");
-
-        const startedByThread = new Map<ThreadId, Deferred.Deferred<void>>([
-          [postRestartThreadId, yield* Deferred.make<void>()],
-          [inflightPinThreadId, yield* Deferred.make<void>()],
-          [unpinnedControlThreadId, yield* Deferred.make<void>()],
-          [defenseThreadId, yield* Deferred.make<void>()],
-        ]);
-        const releaseByThread = new Map<ThreadId, Deferred.Deferred<void>>([
-          [postRestartThreadId, yield* Deferred.make<void>()],
-          [inflightPinThreadId, yield* Deferred.make<void>()],
-          [unpinnedControlThreadId, yield* Deferred.make<void>()],
-          [defenseThreadId, yield* Deferred.make<void>()],
-        ]);
-
-        const layer = makeIntegrationLayer({
-          name: "antigravity-r3-cf17",
-          cwd,
-          providers,
-          recordedTurns,
-          settings: { continueThreadsAfterServerUpdate: true },
-          outcomeFor: (instanceId, turn) => {
-            if (turn.runOrdinal === 1) {
-              return {
-                behavior: "succeed",
-                assistantText: `Run 1 context for ${turn.threadId}`,
-                pause: {
-                  onStarted: startedByThread.get(turn.threadId)!,
-                  release: releaseByThread.get(turn.threadId)!,
-                },
-              };
-            }
-            return instanceId === ProviderInstanceId.make("antigravity")
-              ? { behavior: "usage_limit" }
-              : { behavior: "succeed", assistantText: "FAILOVER_TO_AGY2" };
-          },
-        });
-
-        const settingsLayer = ServerSettingsService.layerTest(
-          settingsForProviders(providers, { continueThreadsAfterServerUpdate: true }),
-        );
-
-        yield* Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
-          const eventSink = yield* EventSink.EventSinkV2;
-          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-
-          const startAndCancelForRestart = (input: {
-            readonly threadId: ThreadId;
-            readonly initialPinned?: boolean;
-            readonly pinInFlightBeforeCancel?: boolean;
-          }) =>
-            Effect.gen(function* () {
-              yield* orchestrator.dispatch({
-                type: "thread.create",
-                commandId: CommandId.make(`create:${input.threadId}`),
-                threadId: input.threadId,
-                projectId: PROJECT_ID,
-                title: String(input.threadId),
-                modelSelection: {
-                  instanceId: ProviderInstanceId.make("antigravity"),
-                  model: "gemini-4-neon",
-                },
-                ...(input.initialPinned === true ? { antigravityFailoverPinned: true } : {}),
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                branch: null,
-                worktreePath: cwd,
-                createdBy: "user",
-                creationSource: "web",
-              });
-              const waitRunning = yield* orchestrator.streamDomainEvents.pipe(
-                Stream.filter(
-                  (event) =>
-                    event.type === "provider-turn.updated" &&
-                    event.threadId === input.threadId &&
-                    event.payload.status === "running",
-                ),
-                Stream.take(1),
-                Stream.runDrain,
-                Effect.forkScoped({ startImmediately: true }),
-              );
-              yield* Effect.yieldNow;
-              yield* orchestrator.dispatch({
-                type: "message.dispatch",
-                commandId: CommandId.make(`run1:${input.threadId}`),
-                threadId: input.threadId,
-                messageId: MessageId.make(`message:${input.threadId}:1`),
-                text: `SENSITIVE_PRE_RESTART_${input.threadId}`,
-                attachments: [],
-                dispatchMode: { type: "start_immediately" },
-                createdBy: "user",
-                creationSource: "web",
-              });
-              yield* Deferred.await(startedByThread.get(input.threadId)!);
-              yield* Fiber.join(waitRunning);
-
-              if (input.pinInFlightBeforeCancel === true) {
-                yield* orchestrator.dispatch({
-                  type: "thread.model-selection.set",
-                  commandId: CommandId.make(`inflight-pin:${input.threadId}`),
-                  threadId: input.threadId,
-                  modelSelection: {
-                    instanceId: ProviderInstanceId.make("antigravity"),
-                    model: "claude-opus-5-5",
-                  },
-                  antigravityFailoverPinned: true,
-                });
-              }
-
-              const liveProjection = yield* orchestrator.getThreadProjection(input.threadId);
-              const now = yield* DateTime.now;
-              assert.equal(
-                RestartContinuation.restartContinuationRun(liveProjection, now)?.id,
-                liveProjection.runs[0]!.id,
-              );
-
-              // Simulate server-restart cancellation of the active run.
-              const run1 = liveProjection.runs[0]!;
-              const attempt1 = liveProjection.attempts.find(
-                (entry) => entry.id === run1.activeAttemptId,
-              )!;
-              const node1 = liveProjection.nodes.find((entry) => entry.id === run1.rootNodeId)!;
-              const turn1 = liveProjection.providerTurns.find(
-                (entry) => entry.runAttemptId === run1.activeAttemptId,
-              )!;
-              yield* eventSink.write({
-                events: [
-                  {
-                    id: EventId.make(`event:runtime-reconcile:${input.threadId}:turn`),
-                    type: "provider-turn.updated",
-                    threadId: input.threadId,
-                    runId: run1.id,
-                    nodeId: node1.id,
-                    providerInstanceId: run1.providerInstanceId,
-                    occurredAt: now,
-                    payload: { ...turn1, status: "cancelled", completedAt: now },
-                  },
-                  {
-                    id: EventId.make(`event:runtime-reconcile:${input.threadId}:node`),
-                    type: "node.updated",
-                    threadId: input.threadId,
-                    runId: run1.id,
-                    nodeId: node1.id,
-                    providerInstanceId: run1.providerInstanceId,
-                    occurredAt: now,
-                    payload: { ...node1, status: "cancelled", completedAt: now },
-                  },
-                  {
-                    id: EventId.make(`event:runtime-reconcile:${input.threadId}:attempt`),
-                    type: "run-attempt.updated",
-                    threadId: input.threadId,
-                    runId: run1.id,
-                    nodeId: node1.id,
-                    providerInstanceId: run1.providerInstanceId,
-                    occurredAt: now,
-                    payload: { ...attempt1, status: "cancelled", completedAt: now },
-                  },
-                  {
-                    id: EventId.make(`event:runtime-reconcile:${input.threadId}:run`),
-                    type: "run.updated",
-                    threadId: input.threadId,
-                    runId: run1.id,
-                    nodeId: node1.id,
-                    providerInstanceId: run1.providerInstanceId,
-                    occurredAt: now,
-                    payload: { ...run1, status: "cancelled", completedAt: now },
-                  },
-                ],
-              });
-              return run1.id;
-            });
-
-          // Scenario A: post-restart same-instance different-model pin.
-          const postRestartRun1Id = yield* startAndCancelForRestart({
-            threadId: postRestartThreadId,
-          });
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r3-cf17-post-pin"),
-            threadId: postRestartThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            antigravityFailoverPinned: true,
-          });
-          const waitPostRestartFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === postRestartThreadId &&
-                event.payload.ordinal === 2 &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* RestartContinuation.continueRestartedRun({
-            threadId: postRestartThreadId,
-            sourceRunId: postRestartRun1Id,
-          }).pipe(Effect.provide(settingsLayer));
-          yield* Fiber.join(waitPostRestartFailed);
-          yield* worker.drain();
-
-          const postRestartFinal = yield* orchestrator.getThreadProjection(postRestartThreadId);
-          assert.equal(postRestartFinal.thread.antigravityFailoverPinned, true);
-          assert.equal(postRestartFinal.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(
-            postRestartFinal.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-          assert.equal(postRestartFinal.runs[1]?.status, "failed");
-          assert.equal(postRestartFinal.contextHandoffs.length, 0);
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === postRestartThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          // Scenario B: pre-restart in-flight same-instance different-model pin.
-          const inflightRun1Id = yield* startAndCancelForRestart({
-            threadId: inflightPinThreadId,
-            pinInFlightBeforeCancel: true,
-          });
-          const waitInflightFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === inflightPinThreadId &&
-                event.payload.ordinal === 2 &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* RestartContinuation.continueRestartedRun({
-            threadId: inflightPinThreadId,
-            sourceRunId: inflightRun1Id,
-          }).pipe(Effect.provide(settingsLayer));
-          yield* Fiber.join(waitInflightFailed);
-          yield* worker.drain();
-
-          const inflightFinal = yield* orchestrator.getThreadProjection(inflightPinThreadId);
-          assert.equal(inflightFinal.thread.antigravityFailoverPinned, true);
-          assert.equal(inflightFinal.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(
-            inflightFinal.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-          assert.equal(inflightFinal.runs[1]?.status, "failed");
-          assert.equal(inflightFinal.contextHandoffs.length, 0);
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === inflightPinThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          // Scenario C (defense-in-depth): direct message.dispatch with restartContinuationOfRunId
-          // omitting antigravityFailoverPinned still preserves same-instance pin in Orchestrator.
-          const defenseRun1Id = yield* startAndCancelForRestart({
-            threadId: defenseThreadId,
-            pinInFlightBeforeCancel: true,
-          });
-          const waitDefenseFailed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === defenseThreadId &&
-                event.payload.ordinal === 2 &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r3-cf17-defense-dispatch"),
-            threadId: defenseThreadId,
-            messageId: MessageId.make("message:r3-cf17-defense:2"),
-            text: "Continue where you left off.",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "agent",
-            creationSource: "server",
-            restartContinuationOfRunId: defenseRun1Id,
-          });
-          yield* Fiber.join(waitDefenseFailed);
-          yield* worker.drain();
-
-          const defenseFinal = yield* orchestrator.getThreadProjection(defenseThreadId);
-          assert.equal(defenseFinal.thread.antigravityFailoverPinned, true);
-          assert.equal(defenseFinal.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(
-            defenseFinal.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity"),
-          );
-          assert.equal(defenseFinal.runs[1]?.status, "failed");
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === defenseThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          // Scenario D (control): explicitly unpinned thread after restart stays unpinned and fails over.
-          const unpinnedRun1Id = yield* startAndCancelForRestart({
-            threadId: unpinnedControlThreadId,
-            initialPinned: true,
-          });
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r3-cf17-unpin"),
-            threadId: unpinnedControlThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-          });
-          const waitUnpinnedCompleted = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === unpinnedControlThreadId &&
-                event.payload.ordinal === 2 &&
-                event.payload.status === "completed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* RestartContinuation.continueRestartedRun({
-            threadId: unpinnedControlThreadId,
-            sourceRunId: unpinnedRun1Id,
-          }).pipe(Effect.provide(settingsLayer));
-          yield* Fiber.join(waitUnpinnedCompleted);
-          yield* worker.drain();
-
-          const unpinnedFinal = yield* orchestrator.getThreadProjection(unpinnedControlThreadId);
-          assert.notEqual(unpinnedFinal.thread.antigravityFailoverPinned, true);
-          assert.notEqual(unpinnedFinal.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(
-            unpinnedFinal.thread.providerInstanceId,
-            ProviderInstanceId.make("antigravity_2"),
-          );
-          assert.equal(unpinnedFinal.runs[1]?.status, "completed");
-        }).pipe(
-          Effect.ensuring(
-            Effect.forEach([...releaseByThread.values()], (deferred) =>
-              Deferred.succeed(deferred, undefined).pipe(Effect.ignore),
-            ),
-          ),
-          Effect.provide(layer),
-        );
-      }),
-  );
-
-  it.effect(
-    "R4-CF-06: unpinned queued messages and deferred steers with same-instance model or option changes preserve later thread pins across start, preflight, deferred steer, and promote-to-steer",
-    () =>
-      Effect.gen(function* () {
-        yield* TestClock.setTime(NOW);
-        const cwd = yield* checkpointWorkspace("antigravity-r4-cf06-unpinned-queue-pin");
-        const recordedTurns: Array<{
-          readonly instanceId: ProviderInstanceId;
-          readonly threadId: ThreadId;
-          readonly text: string;
-          readonly model: string;
-        }> = [];
-        const makeDefaultProviders = () => [
-          makeAntigravityProvider("antigravity", {
-            displayName: "AGY-1",
-            usageLimits: makeLimits([
-              { id: "gemini-5h", usedPercent: 10 },
-              { id: "3p-5h", usedPercent: 10 },
-            ]),
-          }),
-          makeAntigravityProvider("antigravity_2", {
-            displayName: "AGY-2",
-            usageLimits: makeLimits([
-              { id: "gemini-5h", usedPercent: 10 },
-              { id: "3p-5h", usedPercent: 10 },
-            ]),
-          }),
-        ];
-        const initialProviders = makeDefaultProviders();
-        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(initialProviders);
-
-        const runtimeQueueThreadId = ThreadId.make("thread:r4-cf06-runtime-queue");
-        const preflightQueueThreadId = ThreadId.make("thread:r4-cf06-preflight-queue");
-        const deferredSteerThreadId = ThreadId.make("thread:r4-cf06-deferred-steer");
-        const manualPromoteThreadId = ThreadId.make("thread:r4-cf06-manual-promote");
-        const explicitUnpinThreadId = ThreadId.make("thread:r4-cf06-explicit-unpin");
-        const crossInstanceThreadId = ThreadId.make("thread:r4-cf06-cross-instance");
-
-        const runtimeRun1Started = yield* Deferred.make<void>();
-        const releaseRuntimeRun1 = yield* Deferred.make<void>();
-        const preflightRun1Started = yield* Deferred.make<void>();
-        const releasePreflightRun1 = yield* Deferred.make<void>();
-        const deferredBeforeRunning = yield* Deferred.make<void>();
-        const releaseDeferredRunning = yield* Deferred.make<void>();
-        const deferredRun1Started = yield* Deferred.make<void>();
-        const releaseDeferredRun1 = yield* Deferred.make<void>();
-        const manualRun1Started = yield* Deferred.make<void>();
-        const releaseManualRun1 = yield* Deferred.make<void>();
-        const unpinRun1Started = yield* Deferred.make<void>();
-        const releaseUnpinRun1 = yield* Deferred.make<void>();
-        const crossRun1Started = yield* Deferred.make<void>();
-        const releaseCrossRun1 = yield* Deferred.make<void>();
-
-        const layer = makeIntegrationLayer({
-          name: "antigravity-r4-cf06",
-          cwd,
-          providers: initialProviders,
-          providersRef,
-          recordedTurns,
-          outcomeFor: (instanceId, turn) => {
-            if (turn.message.text === "R4_RUNTIME_RUN1") {
-              return {
-                behavior: "succeed",
-                assistantText: "R4_RUNTIME_SENSITIVE_CONTEXT",
-                pause: { onStarted: runtimeRun1Started, release: releaseRuntimeRun1 },
-              };
-            }
-            if (turn.message.text === "R4_PREFLIGHT_RUN1") {
-              return {
-                behavior: "succeed",
-                assistantText: "R4_PREFLIGHT_SENSITIVE_CONTEXT",
-                pause: { onStarted: preflightRun1Started, release: releasePreflightRun1 },
-              };
-            }
-            if (turn.message.text === "R4_PREFLIGHT_QUEUED_CLAUDE") {
-              return {
-                behavior: "succeed",
-                assistantText: `PREFLIGHT_RAN_ON_${instanceId}`,
-              };
-            }
-            if (turn.message.text === "R4_DEFERRED_RUN1") {
-              return {
-                behavior: "succeed",
-                assistantText: "R4_DEFERRED_SENSITIVE_CONTEXT",
-                pauseBeforeRunning: {
-                  onBeforeRunning: deferredBeforeRunning,
-                  releaseRunning: releaseDeferredRunning,
-                },
-                pause: { onStarted: deferredRun1Started, release: releaseDeferredRun1 },
-              };
-            }
-            if (turn.message.text === "R4_MANUAL_RUN1") {
-              return {
-                behavior: "succeed",
-                assistantText: "R4_MANUAL_SENSITIVE_CONTEXT",
-                pause: { onStarted: manualRun1Started, release: releaseManualRun1 },
-              };
-            }
-            if (turn.message.text === "R4_UNPIN_RUN1") {
-              return {
-                behavior: "succeed",
-                assistantText: "R4_UNPIN_INITIAL_CONTEXT",
-                pause: { onStarted: unpinRun1Started, release: releaseUnpinRun1 },
-              };
-            }
-            if (turn.message.text === "R4_CROSS_RUN1") {
-              return {
-                behavior: "succeed",
-                assistantText: "R4_CROSS_INITIAL_CONTEXT",
-                pause: { onStarted: crossRun1Started, release: releaseCrossRun1 },
-              };
-            }
-            if (turn.message.text === "R4_CROSS_QUEUED_AGY2") {
-              return {
-                behavior: "succeed",
-                assistantText: `CROSS_RAN_ON_${instanceId}`,
-              };
-            }
-            return instanceId === ProviderInstanceId.make("antigravity")
-              ? { behavior: "usage_limit" }
-              : { behavior: "succeed", assistantText: "FAILOVER_TO_AGY2" };
-          },
-        });
-
-        yield* Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
-          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-
-          // Scenario 1: queue_after_active with different same-instance model on unpinned thread
-          // -> pin thread -> Run 1 ends -> Run 2 hits usage_limit (runtime failover blocked, pin preserved).
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r4-cf06-s1-create"),
-            threadId: runtimeQueueThreadId,
-            projectId: PROJECT_ID,
-            title: "R4-CF-06 Runtime Queue",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s1-run1"),
-            threadId: runtimeQueueThreadId,
-            messageId: MessageId.make("message:r4-cf06-s1-1"),
-            text: "R4_RUNTIME_RUN1",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(runtimeRun1Started);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s1-queue"),
-            threadId: runtimeQueueThreadId,
-            messageId: MessageId.make("message:r4-cf06-s1-2"),
-            text: "R4_RUNTIME_QUEUED_CLAUDE",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const s1Queued = yield* orchestrator.getThreadProjection(runtimeQueueThreadId);
-          assert.isUndefined(s1Queued.runs[1]?.antigravityFailoverPinned);
-
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r4-cf06-s1-pin"),
-            threadId: runtimeQueueThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-          const waitS1Failed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === runtimeQueueThreadId &&
-                event.payload.id === s1Queued.runs[1]!.id &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* Deferred.succeed(releaseRuntimeRun1, undefined);
-          yield* Fiber.join(waitS1Failed);
-          yield* worker.drain();
-
-          const s1Final = yield* orchestrator.getThreadProjection(runtimeQueueThreadId);
-          assert.equal(s1Final.thread.antigravityFailoverPinned, true);
-          assert.equal(s1Final.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(s1Final.thread.providerInstanceId, ProviderInstanceId.make("antigravity"));
-          assert.equal(s1Final.thread.modelSelection.model, "claude-opus-5-5");
-          assert.equal(s1Final.runs[1]?.status, "failed");
-          assert.equal(s1Final.contextHandoffs.length, 0);
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === runtimeQueueThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          // Expire runtime cooldown from Scenario 1 before Scenario 2.
-          yield* TestClock.adjust("169 hours");
-
-          // Scenario 2: same flow with 100% quota on antigravity (5% on antigravity_2) ->
-          // immediate preflight failover blocked and pin preserved.
-          yield* Ref.set(providersRef, [
-            makeAntigravityProvider("antigravity", {
-              displayName: "AGY-1",
-              usageLimits: makeLimits([
-                { id: "gemini-5h", usedPercent: 10 },
-                { id: "3p-5h", usedPercent: 100 },
-              ]),
-            }),
-            makeAntigravityProvider("antigravity_2", {
-              displayName: "AGY-2",
-              usageLimits: makeLimits([
-                { id: "gemini-5h", usedPercent: 10 },
-                { id: "3p-5h", usedPercent: 5 },
-              ]),
-            }),
-          ]);
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r4-cf06-s2-create"),
-            threadId: preflightQueueThreadId,
-            projectId: PROJECT_ID,
-            title: "R4-CF-06 Preflight Queue",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s2-run1"),
-            threadId: preflightQueueThreadId,
-            messageId: MessageId.make("message:r4-cf06-s2-1"),
-            text: "R4_PREFLIGHT_RUN1",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(preflightRun1Started);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s2-queue"),
-            threadId: preflightQueueThreadId,
-            messageId: MessageId.make("message:r4-cf06-s2-2"),
-            text: "R4_PREFLIGHT_QUEUED_CLAUDE",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const s2Queued = yield* orchestrator.getThreadProjection(preflightQueueThreadId);
-          assert.isUndefined(s2Queued.runs[1]?.antigravityFailoverPinned);
-
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r4-cf06-s2-pin"),
-            threadId: preflightQueueThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-          const waitS2Done = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === preflightQueueThreadId &&
-                event.payload.id === s2Queued.runs[1]!.id &&
-                event.payload.status === "completed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* Deferred.succeed(releasePreflightRun1, undefined);
-          yield* Fiber.join(waitS2Done);
-          yield* worker.drain();
-
-          const s2Final = yield* orchestrator.getThreadProjection(preflightQueueThreadId);
-          assert.equal(s2Final.thread.antigravityFailoverPinned, true);
-          assert.equal(s2Final.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(s2Final.thread.providerInstanceId, ProviderInstanceId.make("antigravity"));
-          assert.equal(s2Final.thread.modelSelection.model, "claude-opus-5-5");
-          assert.equal(s2Final.runs[1]?.providerInstanceId, ProviderInstanceId.make("antigravity"));
-          assert.equal(s2Final.runs[1]?.status, "completed");
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === preflightQueueThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          yield* Ref.set(providersRef, makeDefaultProviders());
-
-          // Scenario 3: deferred steer while Run 1 is starting with option-only change
-          // (thought_level: "xhigh") on unpinned thread -> pin thread -> deliverDeferredSteers
-          // promotes steer -> pin preserved on usage_limit.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r4-cf06-s3-create"),
-            threadId: deferredSteerThreadId,
-            projectId: PROJECT_ID,
-            title: "R4-CF-06 Deferred Steer Option Change",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s3-run1"),
-            threadId: deferredSteerThreadId,
-            messageId: MessageId.make("message:r4-cf06-s3-1"),
-            text: "R4_DEFERRED_RUN1",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(deferredBeforeRunning);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s3-steer"),
-            threadId: deferredSteerThreadId,
-            messageId: MessageId.make("message:r4-cf06-s3-steer"),
-            text: "R4_DEFERRED_STEER_XHIGH",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-              options: [{ id: "thought_level", value: "xhigh" }],
-            },
-            deliveryIntent: "steer",
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const s3Queued = yield* orchestrator.getThreadProjection(deferredSteerThreadId);
-          assert.equal(s3Queued.runs[1]?.status, "queued");
-          assert.equal(s3Queued.runs[1]?.steerWhenReadyRunId, s3Queued.runs[0]!.id);
-          assert.isUndefined(s3Queued.runs[1]?.antigravityFailoverPinned);
-
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r4-cf06-s3-pin"),
-            threadId: deferredSteerThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-          const waitS3Promoted = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === deferredSteerThreadId &&
-                event.payload.id === s3Queued.runs[1]!.id &&
-                event.payload.status === "cancelled",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          const waitS3Failed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === deferredSteerThreadId &&
-                event.payload.id === s3Queued.runs[0]!.id &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* Deferred.succeed(releaseDeferredRunning, undefined);
-          yield* Deferred.await(deferredRun1Started);
-          yield* Fiber.join(waitS3Promoted);
-          yield* Deferred.succeed(releaseDeferredRun1, undefined);
-          yield* Fiber.join(waitS3Failed);
-          yield* worker.drain();
-
-          const s3Final = yield* orchestrator.getThreadProjection(deferredSteerThreadId);
-          assert.equal(s3Final.thread.antigravityFailoverPinned, true);
-          assert.equal(s3Final.runs[0]?.antigravityFailoverPinned, true);
-          assert.equal(s3Final.thread.providerInstanceId, ProviderInstanceId.make("antigravity"));
-          assert.deepEqual(s3Final.thread.modelSelection.options, [
-            { id: "thought_level", value: "xhigh" },
-          ]);
-          assert.equal(s3Final.runs[0]?.status, "failed");
-          assert.equal(s3Final.contextHandoffs.length, 0);
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === deferredSteerThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          yield* TestClock.adjust("169 hours");
-
-          // Scenario 4: manual queued-message.promote-to-steer after pinning with different
-          // same-instance model preserves pin.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r4-cf06-s4-create"),
-            threadId: manualPromoteThreadId,
-            projectId: PROJECT_ID,
-            title: "R4-CF-06 Manual Promote",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const waitS4Running = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "provider-turn.updated" &&
-                event.threadId === manualPromoteThreadId &&
-                event.payload.status === "running",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s4-run1"),
-            threadId: manualPromoteThreadId,
-            messageId: MessageId.make("message:r4-cf06-s4-1"),
-            text: "R4_MANUAL_RUN1",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(manualRun1Started);
-          yield* Fiber.join(waitS4Running);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s4-queue"),
-            threadId: manualPromoteThreadId,
-            messageId: MessageId.make("message:r4-cf06-s4-2"),
-            text: "R4_MANUAL_PROMOTE_CLAUDE",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const s4Queued = yield* orchestrator.getThreadProjection(manualPromoteThreadId);
-          assert.isUndefined(s4Queued.runs[1]?.antigravityFailoverPinned);
-
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r4-cf06-s4-pin"),
-            threadId: manualPromoteThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-          const waitS4Failed = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === manualPromoteThreadId &&
-                event.payload.id === s4Queued.runs[0]!.id &&
-                event.payload.status === "failed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* orchestrator.dispatch({
-            type: "queued-message.promote-to-steer",
-            commandId: CommandId.make("r4-cf06-s4-promote"),
-            threadId: manualPromoteThreadId,
-            queuedRunId: s4Queued.runs[1]!.id,
-            targetRunId: s4Queued.runs[0]!.id,
-          });
-          yield* Deferred.succeed(releaseManualRun1, undefined);
-          yield* Fiber.join(waitS4Failed);
-          yield* worker.drain();
-
-          const s4Final = yield* orchestrator.getThreadProjection(manualPromoteThreadId);
-          assert.equal(s4Final.thread.antigravityFailoverPinned, true);
-          assert.equal(s4Final.runs[0]?.antigravityFailoverPinned, true);
-          assert.equal(s4Final.thread.providerInstanceId, ProviderInstanceId.make("antigravity"));
-          assert.equal(s4Final.thread.modelSelection.model, "claude-opus-5-5");
-          assert.equal(s4Final.runs[0]?.status, "failed");
-          assert.equal(s4Final.contextHandoffs.length, 0);
-          assert.isEmpty(
-            recordedTurns.filter(
-              (turn) =>
-                turn.threadId === manualPromoteThreadId &&
-                turn.instanceId === ProviderInstanceId.make("antigravity_2"),
-            ),
-          );
-
-          yield* TestClock.adjust("169 hours");
-
-          // Scenario 5 (control): explicit antigravityFailoverPinned: false on queued message
-          // still explicitly unpins even when queued on an unpinned thread that is later pinned.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r4-cf06-s5-create"),
-            threadId: explicitUnpinThreadId,
-            projectId: PROJECT_ID,
-            title: "R4-CF-06 Explicit Unpin Control",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s5-run1"),
-            threadId: explicitUnpinThreadId,
-            messageId: MessageId.make("message:r4-cf06-s5-1"),
-            text: "R4_UNPIN_RUN1",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(unpinRun1Started);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s5-queue"),
-            threadId: explicitUnpinThreadId,
-            messageId: MessageId.make("message:r4-cf06-s5-2"),
-            text: "R4_EXPLICIT_UNPIN_QUEUED",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            antigravityFailoverPinned: false,
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const s5Queued = yield* orchestrator.getThreadProjection(explicitUnpinThreadId);
-          assert.equal(s5Queued.runs[1]?.antigravityFailoverPinned, false);
-
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r4-cf06-s5-pin"),
-            threadId: explicitUnpinThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-          const waitS5Done = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === explicitUnpinThreadId &&
-                event.payload.id === s5Queued.runs[1]!.id &&
-                event.payload.status === "completed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* Deferred.succeed(releaseUnpinRun1, undefined);
-          yield* Fiber.join(waitS5Done);
-          yield* worker.drain();
-
-          const s5Final = yield* orchestrator.getThreadProjection(explicitUnpinThreadId);
-          assert.notEqual(s5Final.thread.antigravityFailoverPinned, true);
-          assert.notEqual(s5Final.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(s5Final.thread.providerInstanceId, ProviderInstanceId.make("antigravity_2"));
-          assert.equal(s5Final.runs[1]?.status, "completed");
-
-          yield* TestClock.adjust("169 hours");
-
-          // Scenario 6 (control): cross-instance queued run on unpinned thread does not leak
-          // a later pin across Antigravity instances.
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("r4-cf06-s6-create"),
-            threadId: crossInstanceThreadId,
-            projectId: PROJECT_ID,
-            title: "R4-CF-06 Cross-Instance Control",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s6-run1"),
-            threadId: crossInstanceThreadId,
-            messageId: MessageId.make("message:r4-cf06-s6-1"),
-            text: "R4_CROSS_RUN1",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* Deferred.await(crossRun1Started);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("r4-cf06-s6-queue"),
-            threadId: crossInstanceThreadId,
-            messageId: MessageId.make("message:r4-cf06-s6-2"),
-            text: "R4_CROSS_QUEUED_AGY2",
-            attachments: [],
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity_2"),
-              model: "gemini-4-neon",
-            },
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const s6Queued = yield* orchestrator.getThreadProjection(crossInstanceThreadId);
-          assert.isUndefined(s6Queued.runs[1]?.antigravityFailoverPinned);
-
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("r4-cf06-s6-pin"),
-            threadId: crossInstanceThreadId,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-          const waitS6Done = yield* orchestrator.streamDomainEvents.pipe(
-            Stream.filter(
-              (event) =>
-                event.type === "run.updated" &&
-                event.threadId === crossInstanceThreadId &&
-                event.payload.id === s6Queued.runs[1]!.id &&
-                event.payload.status === "completed",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped({ startImmediately: true }),
-          );
-          yield* Effect.yieldNow;
-          yield* Deferred.succeed(releaseCrossRun1, undefined);
-          yield* Fiber.join(waitS6Done);
-          yield* worker.drain();
-
-          const s6Final = yield* orchestrator.getThreadProjection(crossInstanceThreadId);
-          assert.equal(s6Final.thread.providerInstanceId, ProviderInstanceId.make("antigravity_2"));
-          assert.notEqual(s6Final.thread.antigravityFailoverPinned, true);
-          assert.notEqual(s6Final.runs[1]?.antigravityFailoverPinned, true);
-          assert.equal(s6Final.runs[1]?.status, "completed");
-        }).pipe(
-          Effect.ensuring(
-            Effect.all([
-              Deferred.succeed(releaseRuntimeRun1, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releasePreflightRun1, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseDeferredRunning, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseDeferredRun1, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseManualRun1, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseUnpinRun1, undefined).pipe(Effect.ignore),
-              Deferred.succeed(releaseCrossRun1, undefined).pipe(Effect.ignore),
             ]),
           ),
           Effect.provide(layer),
@@ -7252,214 +6223,6 @@ describe("Antigravity auto-failover integration", () => {
               assert.equal(subagentFinal?.completionDelivery?.state, "delivered");
             }),
         );
-      }),
-  );
-
-  it.effect(
-    "R4-CF-06: chained queued runs resolve effectiveBasePinned across prior queued runs (pin-after-Q1 unpins on Q2 model change, and Q2 behind unpinned Q1 preserves unpin)",
-    () =>
-      Effect.gen(function* () {
-        yield* TestClock.setTime(NOW);
-        const cwd = yield* checkpointWorkspace("antigravity-r4-cf06-chained-queue");
-        const initialProviders = [
-          makeAntigravityProvider("antigravity", {
-            displayName: "AGY-1",
-            usageLimits: makeLimits([
-              { id: "gemini-5h", usedPercent: 10 },
-              { id: "3p-5h", usedPercent: 10 },
-            ]),
-          }),
-          makeAntigravityProvider("antigravity_2", {
-            displayName: "AGY-2",
-            usageLimits: makeLimits([
-              { id: "gemini-5h", usedPercent: 10 },
-              { id: "3p-5h", usedPercent: 10 },
-            ]),
-          }),
-        ];
-        const run1StartedA = yield* Deferred.make<void>();
-        const releaseRun1A = yield* Deferred.make<void>();
-        const run1StartedB = yield* Deferred.make<void>();
-        const releaseRun1B = yield* Deferred.make<void>();
-
-        const layer = makeIntegrationLayer({
-          name: "antigravity-r4-cf06-chained",
-          cwd,
-          providers: initialProviders,
-          recordedTurns: [],
-          outcomeFor: (_instanceId, turn) => {
-            if (turn.message.text === "CHAIN_A_RUN1") {
-              return {
-                behavior: "succeed",
-                assistantText: "ok",
-                pause: { onStarted: run1StartedA, release: releaseRun1A },
-              };
-            }
-            if (turn.message.text === "CHAIN_B_RUN1") {
-              return {
-                behavior: "succeed",
-                assistantText: "ok",
-                pause: { onStarted: run1StartedB, release: releaseRun1B },
-              };
-            }
-            return { behavior: "succeed", assistantText: "ok" };
-          },
-        });
-
-        yield* Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
-          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-          const projectId = ProjectId.make("project:r4-cf06-chained");
-
-          // Case A (unpinned -> Q1 same-instance -> pin thread -> Q2 changes model omitting pin):
-          // Effective base at Q1 is pinned=true, so Q2 changing model must record explicit unpin (false).
-          const threadA = ThreadId.make("thread:r4-cf06-chain-a");
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("chain-a-create"),
-            threadId: threadA,
-            projectId,
-            title: "Chain A",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("chain-a-run1"),
-            threadId: threadA,
-            messageId: MessageId.make("message:chain-a-run1"),
-            text: "CHAIN_A_RUN1",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const drainA = yield* Effect.forkScoped(worker.drain());
-          yield* Deferred.await(run1StartedA);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("chain-a-q1"),
-            threadId: threadA,
-            messageId: MessageId.make("message:chain-a-q1"),
-            text: "CHAIN_A_Q1",
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("chain-a-pin"),
-            threadId: threadA,
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("chain-a-q2"),
-            threadId: threadA,
-            messageId: MessageId.make("message:chain-a-q2"),
-            text: "CHAIN_A_Q2",
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const projA = yield* orchestrator.getThreadProjection(threadA);
-          assert.isUndefined(projA.runs[1]?.antigravityFailoverPinned);
-          assert.equal(projA.runs[2]?.antigravityFailoverPinned, false);
-
-          yield* Deferred.succeed(releaseRun1A, undefined);
-          yield* Fiber.join(drainA);
-
-          // Case B (pinned -> Q1 changes model -> unpins (false) -> Q2 behind Q1 omits pin):
-          // Effective base at Q1 is false, so Q2 must also persist false (never resurrect pin if Q1 is cancelled).
-          const threadB = ThreadId.make("thread:r4-cf06-chain-b");
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make("chain-b-create"),
-            threadId: threadB,
-            projectId,
-            title: "Chain B",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "gemini-4-neon",
-            },
-            antigravityFailoverPinned: true,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("chain-b-run1"),
-            threadId: threadB,
-            messageId: MessageId.make("message:chain-b-run1"),
-            text: "CHAIN_B_RUN1",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const drainB = yield* Effect.forkScoped(worker.drain());
-          yield* Deferred.await(run1StartedB);
-
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("chain-b-q1"),
-            threadId: threadB,
-            messageId: MessageId.make("message:chain-b-q1"),
-            text: "CHAIN_B_Q1",
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              model: "claude-opus-5-5",
-            },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make("chain-b-q2"),
-            threadId: threadB,
-            messageId: MessageId.make("message:chain-b-q2"),
-            text: "CHAIN_B_Q2",
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "user",
-            creationSource: "web",
-          });
-          const projB = yield* orchestrator.getThreadProjection(threadB);
-          assert.equal(projB.runs[1]?.antigravityFailoverPinned, false);
-          assert.equal(projB.runs[2]?.antigravityFailoverPinned, false);
-
-          yield* Deferred.succeed(releaseRun1B, undefined);
-          yield* Fiber.join(drainB);
-        }).pipe(Effect.provide(layer));
       }),
   );
 

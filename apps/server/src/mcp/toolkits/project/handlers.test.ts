@@ -29,7 +29,6 @@ import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as DocumentText from "../../../provider/DocumentText.ts";
-import * as AntigravityFailover from "../../../orchestration-v2/AntigravityFailover.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -59,7 +58,6 @@ const clientLaunchHarness = (input: {
   readonly overrideModel?: ModelSelection;
   readonly projectProviderOverrides?: Record<string, { readonly enabled: boolean }>;
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
-  readonly suppressedPreflight?: Array<boolean>;
   readonly workspaceRoot?: string;
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
   readonly hostedAppUrl?: string;
@@ -130,9 +128,6 @@ const clientLaunchHarness = (input: {
                 id: launch.threadId,
                 projectId: launch.projectId,
                 modelSelection: launch.modelSelection,
-                ...(launch.antigravityFailoverPinned === undefined
-                  ? {}
-                  : { antigravityFailoverPinned: launch.antigravityFailoverPinned }),
                 deletedAt: null,
               } as unknown as OrchestrationV2ThreadShell),
         );
@@ -143,9 +138,6 @@ const clientLaunchHarness = (input: {
       launch: (launch) =>
         Effect.gen(function* () {
           input.launched.push(launch);
-          if (input.suppressedPreflight !== undefined) {
-            input.suppressedPreflight.push(yield* AntigravityFailover.SuppressAntigravityPreflight);
-          }
           if (input.refusedByCeiling) {
             return yield* new ThreadLaunch.ThreadLaunchError({
               operation: "create-thread",
@@ -917,11 +909,10 @@ it.effect("a client launches with the fallback for an exhausted default", () =>
 );
 
 it.effect(
-  "pins Antigravity failover only when t3_thread_launch explicitly passes modelSelection.instanceId",
+  "resolves t3_thread_launch modelSelection across explicit instanceId, provider, legacy alias, model-only, and defaults",
   () =>
     Effect.gen(function* () {
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
-      const suppressedPreflight: Array<boolean> = [];
       const makeProvider = (
         instanceId: string,
         driver: string,
@@ -953,7 +944,6 @@ it.effect(
       const { projectId, dependencies } = clientLaunchHarness({
         runtimeModeCeiling: "full-access",
         launched,
-        suppressedPreflight,
         providers,
       });
       const toolkit = yield* ProjectToolkit.pipe(
@@ -994,14 +984,14 @@ it.effect(
         provider: "antigravity",
         model: "gemini-4-neon",
       });
-      // Legacy non-default instance alias passed in `provider` stays pinned and replays pinned.
+      // Legacy non-default instance alias passed in `provider` resolves to that instance and replays.
       yield* launch(
         "Legacy non-default provider alias",
         {
           provider: "antigravity_2",
           model: "gemini-4-neon",
         },
-        "legacy-pin-replay",
+        "legacy-instance-replay",
       );
       yield* launch(
         "Legacy non-default provider alias",
@@ -1009,12 +999,12 @@ it.effect(
           provider: "antigravity_2",
           model: "gemini-4-neon",
         },
-        "legacy-pin-replay",
+        "legacy-instance-replay",
       );
       yield* launch("Model only", {
         model: "claude-sonnet",
       });
-      // Model-only from a claudeAgent project default unambiguously resolves to antigravity (unpinned).
+      // Model-only from a claudeAgent project default unambiguously resolves to antigravity.
       yield* launch("Model only cross-driver", {
         model: "gemini-4-neon",
       });
@@ -1030,17 +1020,6 @@ it.effect(
         { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" },
         { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus" },
       ]);
-      expect(launched.map((entry) => entry.antigravityFailoverPinned)).toEqual([
-        true,
-        true,
-        undefined,
-        true,
-        true,
-        undefined,
-        undefined,
-        undefined,
-      ]);
-      expect(suppressedPreflight).toEqual([true, true, false, true, true, false, false, false]);
     }),
 );
 
@@ -1073,9 +1052,8 @@ it.effect(
         ...extra,
       });
 
-      // 1. Project-disabled inherited antigravity falls back to project-enabled antigravity_2 (unpinned).
+      // 1. Project-disabled inherited antigravity falls back to project-enabled antigravity_2.
       const disabledLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
-      const disabledSuppressed: Array<boolean> = [];
       const disabledHarness = clientLaunchHarness({
         runtimeModeCeiling: "full-access",
         overrideModel: {
@@ -1086,7 +1064,6 @@ it.effect(
           [ProviderInstanceId.make("antigravity")]: { enabled: false },
         },
         launched: disabledLaunched,
-        suppressedPreflight: disabledSuppressed,
         providers: [
           makeProvider("antigravity", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
           makeProvider("antigravity_2", "antigravity", ["gemini-4-neon", "claude-opus-5-5"]),
@@ -1110,12 +1087,9 @@ it.effect(
       expect(disabledResult.at(-1)?.result).toMatchObject({
         modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
       });
-      expect(disabledLaunched[0]?.antigravityFailoverPinned).toBeUndefined();
-      expect(disabledSuppressed).toEqual([false]);
 
       // 2. Exhausted defaultModelSelection + fallbackModelSelection uses defaultSelection.instanceId for model-only input.
       const fallbackLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
-      const fallbackSuppressed: Array<boolean> = [];
       const fallbackHarness = clientLaunchHarness({
         runtimeModeCeiling: "full-access",
         fallbackModel: {
@@ -1123,7 +1097,6 @@ it.effect(
           model: "gpt-6.1-sol",
         },
         launched: fallbackLaunched,
-        suppressedPreflight: fallbackSuppressed,
         providers: [
           makeProvider("claudeAgent", "claudeAgent", ["claude-opus", "shared-model"], {
             usageLimits: {
@@ -1152,8 +1125,6 @@ it.effect(
       expect(fallbackResult.at(-1)?.result).toMatchObject({
         modelSelection: { instanceId: "codex", model: "shared-model" },
       });
-      expect(fallbackLaunched[0]?.antigravityFailoverPinned).toBeUndefined();
-      expect(fallbackSuppressed).toEqual([false]);
     }),
 );
 
@@ -1162,7 +1133,6 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
-      const suppressedPreflight: Array<boolean> = [];
       const makeProvider = (
         instanceId: string,
         driver: string,
@@ -1194,7 +1164,6 @@ it.effect(
       const { projectId, projectDefaults, dependencies } = clientLaunchHarness({
         runtimeModeCeiling: "full-access",
         launched,
-        suppressedPreflight,
         providers,
       });
       // Remove project default so model-only resolution exercises unambiguous vs ambiguous provider lookup.
@@ -1223,7 +1192,7 @@ it.effect(
             Effect.provide(dependencies),
           );
 
-      // Provider-only skips the disabled default instance and picks enabled antigravity_2 without pinning.
+      // Provider-only skips the disabled default instance and picks enabled antigravity_2.
       const providerResolved = yield* launch("Provider skips disabled", {
         provider: "antigravity",
         model: "gemini-4-neon",
@@ -1253,12 +1222,6 @@ it.effect(
       expect(yield* launch("Model unknown", { model: "nonexistent-model" })).toMatchObject({
         code: "invalid_request",
       });
-
-      expect(launched.map((entry) => entry.antigravityFailoverPinned)).toEqual([
-        undefined,
-        undefined,
-      ]);
-      expect(suppressedPreflight).toEqual([false, false]);
     }),
 );
 

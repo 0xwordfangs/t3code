@@ -121,12 +121,6 @@ export class AntigravityFailover extends Context.Reference<AntigravityFailoverSh
   { defaultValue: () => noopFailover },
 ) {}
 
-// Fiber-scoped opt-out so caller-pinned provider instances are not rewritten by pre-flight failover.
-export class SuppressAntigravityPreflight extends Context.Reference<boolean>(
-  "t3/orchestration-v2/SuppressAntigravityPreflight",
-  { defaultValue: () => false },
-) {}
-
 export function antigravityCooldownKey(instanceId: ProviderInstanceId, model: string): string {
   return `${instanceId}\0${antigravityModelQuotaFamily(model) ?? "*"}`;
 }
@@ -860,7 +854,6 @@ export const layer = Layer.effect(
         },
       ),
       preflightSelection: Effect.fn("AntigravityFailover.preflightSelection")(function* (input) {
-        if (yield* SuppressAntigravityPreflight) return null;
         const { providers, settings, cooldowns, nowMs } = yield* readInputs({
           ...(input.providers === undefined ? {} : { providers: input.providers }),
           ...(input.settings === undefined ? {} : { settings: input.settings }),
@@ -873,6 +866,7 @@ export const layer = Layer.effect(
         if (
           current === undefined ||
           !isPersonalOAuthAntigravityInstance(current, settings) ||
+          !resolveProjectProviderInstanceEnabled(settings, input.projectId, current.instanceId) ||
           !isCurrentAntigravitySelectionExhausted({
             current,
             model: input.selection.model,
@@ -943,10 +937,15 @@ export const layer = Layer.effect(
       recordQuotaExhausted: Effect.fn("AntigravityFailover.recordQuotaExhausted")(
         function* (input) {
           const nowMs = yield* Clock.currentTimeMillis;
-          const providers = yield* providerRegistry.getProviders;
-          const accountEmail = normalizeAccountEmail(
-            providers.find((provider) => provider.instanceId === input.instanceId)?.auth.email,
-          );
+          const [providers, settings] = yield* Effect.all([
+            providerRegistry.getProviders,
+            serverSettings.getSettings.pipe(Effect.orDie),
+          ]);
+          const current = providers.find((provider) => provider.instanceId === input.instanceId);
+          if (current === undefined || !isPersonalOAuthAntigravityInstance(current, settings)) {
+            return;
+          }
+          const accountEmail = normalizeAccountEmail(current.auth.email);
           const parsedReset = input.resetAt ? Date.parse(input.resetAt) : Number.NaN;
           const untilMs =
             Number.isFinite(parsedReset) && parsedReset > nowMs
@@ -958,14 +957,29 @@ export const layer = Layer.effect(
             recordedAtMs: nowMs,
             ...(accountEmail === undefined ? {} : { accountEmail }),
           };
-          yield* Ref.update(cooldownsRef, (current) => {
+          yield* Ref.update(cooldownsRef, (currentCooldowns) => {
             const next = new Map<string, AntigravityQuotaCooldownEntry>();
-            for (const [existingKey, existingEntry] of current) {
+            for (const [existingKey, existingEntry] of currentCooldowns) {
               if (existingEntry.untilMs > nowMs) {
                 next.set(existingKey, existingEntry);
               }
             }
-            next.set(key, entry);
+            const existing = next.get(key);
+            const sameAccount =
+              existing !== undefined &&
+              (existing.accountEmail === undefined ||
+                accountEmail === undefined ||
+                existing.accountEmail === accountEmail);
+            next.set(
+              key,
+              sameAccount && existing.untilMs > untilMs
+                ? {
+                    ...existing,
+                    recordedAtMs: Math.max(existing.recordedAtMs, nowMs),
+                    ...(accountEmail === undefined ? {} : { accountEmail }),
+                  }
+                : entry,
+            );
             return next;
           });
           yield* persistCooldowns();

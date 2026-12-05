@@ -32,7 +32,7 @@ const McpModelSelectionSource = Schema.Struct({
 /**
  * MCP input schema for `t3_thread_launch` and `t3_thread_configure` `modelSelection`.
  * Unlike contract `ModelSelection`, keeps `instanceId` and `provider` distinct so
- * callers can target a provider family or model without pinning a specific account.
+ * callers can target a provider family or model without specifying a concrete instance.
  */
 export const McpModelSelectionInput = McpModelSelectionSource.pipe(
   Schema.decodeTo(
@@ -69,7 +69,6 @@ export type McpModelSelectionInput = typeof McpModelSelectionInput.Type;
 
 export interface ResolvedMcpModelSelection {
   readonly modelSelection: ModelSelection;
-  readonly explicitInstanceId: boolean;
   readonly provider: ServerProvider | undefined;
 }
 
@@ -194,7 +193,6 @@ export function resolveMcpModelSelection(input: {
     }
     return Effect.succeed({
       modelSelection: toModelSelection(selection.instanceId, selection),
-      explicitInstanceId: true,
       provider,
     });
   }
@@ -214,13 +212,8 @@ export function resolveMcpModelSelection(input: {
       isEnabledForProject: input.isEnabledForProject,
     });
     const instanceId = provider?.instanceId ?? ProviderInstanceId.make(requestedProvider);
-    const explicitInstanceId =
-      provider !== undefined &&
-      provider.driver !== selection.provider &&
-      (provider.instanceId as string) === requestedProvider;
     return Effect.succeed({
       modelSelection: toModelSelection(instanceId, selection),
-      explicitInstanceId,
       provider,
     });
   }
@@ -238,7 +231,6 @@ export function resolveMcpModelSelection(input: {
   if (input.inheritedInstanceId !== undefined && inheritedProvider === undefined) {
     return Effect.succeed({
       modelSelection: toModelSelection(input.inheritedInstanceId, selection),
-      explicitInstanceId: false,
       provider: undefined,
     });
   }
@@ -251,7 +243,6 @@ export function resolveMcpModelSelection(input: {
     ) {
       return Effect.succeed({
         modelSelection: toModelSelection(inheritedProvider.instanceId, selection),
-        explicitInstanceId: false,
         provider: inheritedProvider,
       });
     }
@@ -273,7 +264,6 @@ export function resolveMcpModelSelection(input: {
       if (sibling !== undefined) {
         return Effect.succeed({
           modelSelection: toModelSelection(sibling.instanceId, selection),
-          explicitInstanceId: false,
           provider: sibling,
         });
       }
@@ -299,7 +289,6 @@ export function resolveMcpModelSelection(input: {
     if (provider !== undefined) {
       return Effect.succeed({
         modelSelection: toModelSelection(provider.instanceId, selection),
-        explicitInstanceId: false,
         provider,
       });
     }
@@ -319,7 +308,6 @@ export function resolveMcpModelSelection(input: {
   if (inheritedProvider !== undefined && !anyAdvertising) {
     return Effect.succeed({
       modelSelection: toModelSelection(inheritedProvider.instanceId, selection),
-      explicitInstanceId: false,
       provider: inheritedProvider,
     });
   }

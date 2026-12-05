@@ -1719,7 +1719,7 @@ it.effect("t3_thread_launch rejects /logout as its initial message when unattach
 });
 
 it.effect(
-  "t3_thread_configure persists antigravityFailoverPinned on model selection and provider switch",
+  "t3_thread_configure dispatches thread.model-selection.set and provider.switch for explicit instanceId",
   () => {
     const dispatched: Array<Record<string, unknown>> = [];
     return Effect.gen(function* () {
@@ -1752,13 +1752,11 @@ it.effect(
           type: "thread.model-selection.set",
           threadId: "thread-pin",
           modelSelection: { instanceId: "antigravity", model: "claude-opus-5-5" },
-          antigravityFailoverPinned: true,
         },
         {
           type: "provider.switch",
           threadId: "thread-pin",
           modelSelection: { instanceId: "antigravity_2", model: "claude-opus-5-5" },
-          antigravityFailoverPinned: true,
         },
       ]);
     }).pipe(
@@ -1800,7 +1798,7 @@ it.effect(
 );
 
 it.effect(
-  "t3_thread_configure unpins Antigravity failover on provider-only and model-only selections",
+  "t3_thread_configure resolves provider-only, model-only, and explicit instanceId selections",
   () => {
     const dispatched: Array<Record<string, unknown>> = [];
     const makeProvider = (
@@ -1860,21 +1858,21 @@ it.effect(
             Effect.provideService(McpSchema.McpServerClient, client),
           );
 
-      // Provider-only on a thread already using antigravity_2 keeps antigravity_2 and unpins.
+      // Provider-only on a thread already using antigravity_2 keeps antigravity_2.
       const keepDriverInstance = yield* call({
         threadId: "thread-ag2",
         modelSelection: { provider: "antigravity", model: "claude-opus-5-5" },
       });
       expect(keepDriverInstance.isError).toBe(false);
 
-      // Provider-only on a codex thread switches to antigravity and unpins.
+      // Provider-only on a codex thread switches to antigravity.
       const switchToDriver = yield* call({
         threadId: "thread-codex",
         modelSelection: { provider: "antigravity", model: "gemini-4-neon" },
       });
       expect(switchToDriver.isError).toBe(false);
 
-      // Model-only inherits the thread's current instanceId and unpins.
+      // Model-only inherits the thread's current instanceId.
       const modelOnly = yield* call({
         threadId: "thread-ag2",
         modelSelection: { model: "claude-opus-5-5" },
@@ -1888,7 +1886,7 @@ it.effect(
       });
       expect(declaredFailure(unadvertised)).toMatchObject({ code: "model_unavailable" });
 
-      // Model-only from a codex thread unambiguously resolves to antigravity without pinning.
+      // Model-only from a codex thread unambiguously resolves to antigravity.
       const modelOnlyCrossDriver = yield* call({
         threadId: "thread-codex",
         modelSelection: { model: "gemini-4-neon" },
@@ -1902,55 +1900,49 @@ it.effect(
       });
       expect(declaredFailure(modelOnlyUnknown)).toMatchObject({ code: "model_unavailable" });
 
-      // Pinning semantics: instanceId pins, driver-family provider unpins, legacy non-default instance alias pins.
-      const pinnedDefaultInstance = yield* call({
+      // Explicit instanceId and legacy non-default instance alias both resolve to the requested instance.
+      const explicitDefaultInstance = yield* call({
         threadId: "thread-codex",
         modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
       });
-      expect(pinnedDefaultInstance.isError).toBe(false);
+      expect(explicitDefaultInstance.isError).toBe(false);
 
-      const pinnedLegacyAlias = yield* call({
+      const legacyInstanceAlias = yield* call({
         threadId: "thread-codex",
         modelSelection: { provider: "antigravity_2", model: "gemini-4-neon" },
       });
-      expect(pinnedLegacyAlias.isError).toBe(false);
+      expect(legacyInstanceAlias.isError).toBe(false);
 
       expect(dispatched).toMatchObject([
         {
           type: "thread.model-selection.set",
           threadId: "thread-ag2",
           modelSelection: { instanceId: "antigravity_2", model: "claude-opus-5-5" },
-          antigravityFailoverPinned: false,
         },
         {
           type: "provider.switch",
           threadId: "thread-codex",
           modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
-          antigravityFailoverPinned: false,
         },
         {
           type: "thread.model-selection.set",
           threadId: "thread-ag2",
           modelSelection: { instanceId: "antigravity_2", model: "claude-opus-5-5" },
-          antigravityFailoverPinned: false,
         },
         {
           type: "provider.switch",
           threadId: "thread-codex",
           modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
-          antigravityFailoverPinned: false,
         },
         {
           type: "provider.switch",
           threadId: "thread-codex",
           modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
-          antigravityFailoverPinned: true,
         },
         {
           type: "provider.switch",
           threadId: "thread-codex",
           modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
-          antigravityFailoverPinned: true,
         },
       ]);
     }).pipe(
@@ -2056,21 +2048,21 @@ it.effect(
             Effect.provideService(McpSchema.McpServerClient, client),
           );
 
-      // Provider-only skips project-disabled antigravity and picks antigravity_2 (unpinned).
+      // Provider-only skips project-disabled antigravity and picks antigravity_2.
       const providerOnly = yield* call({
         threadId: "thread-codex",
         modelSelection: { provider: "antigravity", model: "gemini-4-neon" },
       });
       expect(providerOnly.isError).toBe(false);
 
-      // Model-only on a thread whose inherited instance (antigravity) is disabled for the project picks antigravity_2 (unpinned).
+      // Model-only on a thread whose inherited instance (antigravity) is disabled for the project picks antigravity_2.
       const modelOnlyInheritedDisabled = yield* call({
         threadId: "thread-ag1",
         modelSelection: { model: "gemini-4-neon" },
       });
       expect(modelOnlyInheritedDisabled.isError).toBe(false);
 
-      // Model-only from a codex thread unambiguously resolves to project-enabled antigravity_2 (unpinned).
+      // Model-only from a codex thread unambiguously resolves to project-enabled antigravity_2.
       const modelOnlyCrossDriver = yield* call({
         threadId: "thread-codex",
         modelSelection: { model: "gemini-4-neon" },
@@ -2082,19 +2074,16 @@ it.effect(
           type: "provider.switch",
           threadId: "thread-codex",
           modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
-          antigravityFailoverPinned: false,
         },
         {
           type: "provider.switch",
           threadId: "thread-ag1",
           modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
-          antigravityFailoverPinned: false,
         },
         {
           type: "provider.switch",
           threadId: "thread-codex",
           modelSelection: { instanceId: "antigravity_2", model: "gemini-4-neon" },
-          antigravityFailoverPinned: false,
         },
       ]);
     }).pipe(
@@ -2253,19 +2242,16 @@ it.effect(
           type: "provider.switch",
           threadId: "thread-codex-empty",
           modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
-          antigravityFailoverPinned: false,
         },
         {
           type: "provider.switch",
           threadId: "thread-codex-disabled",
           modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
-          antigravityFailoverPinned: false,
         },
         {
           type: "provider.switch",
           threadId: "thread-claude-disabled",
           modelSelection: { instanceId: "antigravity", model: "claude-opus-5-5" },
-          antigravityFailoverPinned: false,
         },
       ]);
     }).pipe(
