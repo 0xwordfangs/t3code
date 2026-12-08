@@ -140,6 +140,7 @@ function makeLimits(
     readonly id: string;
     readonly usedPercent: number;
     readonly resetsAt?: string;
+    readonly windowDurationMins?: number;
   }>,
   checkedAt = "2026-11-21T11:55:00.000Z",
 ): NonNullable<ServerProvider["usageLimits"]> {
@@ -151,6 +152,9 @@ function makeLimits(
       label: window.id,
       usedPercent: window.usedPercent,
       resetsAt: window.resetsAt ?? FUTURE_RESET,
+      ...(window.windowDurationMins === undefined
+        ? {}
+        : { windowDurationMins: window.windowDurationMins }),
     })),
   };
 }
@@ -850,6 +854,897 @@ describe("selectAntigravityFailoverCandidate", () => {
       }),
     );
   });
+
+  it("keeps fractional weekly exhaustion locks active when wk.resetsAt equals entry.untilMs (antigravity_15 reproduction)", () => {
+    const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+    const models = [
+      makeAntigravityModel("gemini-4-neon", ["low", "medium", "high", "xhigh"]),
+      makeAntigravityModel("gemini-4-carbon", ["low", "medium", "high"]),
+      makeAntigravityModel("claude-opus-5-5", ["low", "medium", "high"]),
+    ];
+    const recordedAtMs = NOW - 115 * 60_000;
+    const checkedAtMs = recordedAtMs + 110 * 60_000;
+    const untilMs = NOW + 2 * 24 * 60 * 60_000;
+    const fiveHourResetsAt = formatIso(NOW + 4 * 60 * 60_000);
+    const weeklyResetsAt = formatIso(untilMs);
+
+    const antigravity15 = makeAntigravityProvider("antigravity_15", {
+      models,
+      usageLimits: makeLimits(
+        [
+          {
+            id: "gemini-5h",
+            usedPercent: 12.34,
+            resetsAt: fiveHourResetsAt,
+            windowDurationMins: 5 * 60,
+          },
+          {
+            id: "gemini-weekly",
+            usedPercent: 99.49,
+            resetsAt: weeklyResetsAt,
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+        formatIso(checkedAtMs),
+      ),
+    });
+    const backup = makeAntigravityProvider("antigravity_backup", {
+      models,
+      usageLimits: makeLimits(
+        [
+          {
+            id: "gemini-5h",
+            usedPercent: 5,
+            resetsAt: fiveHourResetsAt,
+            windowDurationMins: 5 * 60,
+          },
+          {
+            id: "gemini-weekly",
+            usedPercent: 10,
+            resetsAt: weeklyResetsAt,
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+        formatIso(checkedAtMs),
+      ),
+    });
+    const providers = [antigravity15, backup];
+    const settings = settingsForProviders(providers);
+    const cooldowns = new Map([
+      [
+        AntigravityFailover.antigravityCooldownKey(antigravity15.instanceId, "gemini-4-neon"),
+        { recordedAtMs, untilMs, accountEmail: "antigravity_15@example.com" },
+      ],
+      [
+        AntigravityFailover.antigravityCooldownKey(antigravity15.instanceId, "gemini-4-carbon"),
+        { recordedAtMs, untilMs, accountEmail: "antigravity_15@example.com" },
+      ],
+    ]);
+
+    for (const model of ["gemini-4-neon", "gemini-4-carbon"] as const) {
+      // Without a persisted cooldown, 99.49% (<100%) does not trigger exhaustedUsageWindow.
+      assert.isNull(
+        AntigravityFailover.selectAntigravityFailoverCandidate({
+          mode: "preflight",
+          projectId: PROJECT_ID,
+          selection: { instanceId: antigravity15.instanceId, model },
+          providers,
+          settings,
+          nowMs: NOW,
+        }),
+      );
+      // With the active cooldown whose untilMs matches wk.resetsAt, the lock MUST stay active.
+      assert.equal(
+        AntigravityFailover.selectAntigravityFailoverCandidate({
+          mode: "preflight",
+          projectId: PROJECT_ID,
+          selection: { instanceId: antigravity15.instanceId, model },
+          providers,
+          settings,
+          nowMs: NOW,
+          cooldowns,
+        })?.toInstanceId,
+        backup.instanceId,
+      );
+    }
+  });
+
+  it("handles short-duration cooldowns (5m < origDurationMs <= 5h01m) across active 5h exhaustion, hidden 2h throttles, and late-cycle Ultra upgrades", () => {
+    const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+    const hourMs = 60 * 60_000;
+    const dayMs = 24 * hourMs;
+    const recordedAtMs = NOW - 10 * 60_000;
+    const checkedAtMs = NOW - 60_000;
+    const checkedAt = formatIso(checkedAtMs);
+
+    const backup = makeAntigravityProvider("antigravity_backup", {
+      usageLimits: makeLimits(
+        [
+          {
+            id: "gemini-5h",
+            usedPercent: 5,
+            resetsAt: formatIso(NOW + 4 * hourMs),
+            windowDurationMins: 5 * 60,
+          },
+          {
+            id: "gemini-weekly",
+            usedPercent: 10,
+            resetsAt: formatIso(NOW + 4 * dayMs),
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+        checkedAt,
+      ),
+    });
+
+    const preflightWithEntry = (
+      windows: Parameters<typeof makeLimits>[0],
+      entry: AntigravityFailover.AntigravityQuotaCooldownEntry,
+    ) => {
+      const current = makeAntigravityProvider("antigravity", {
+        usageLimits: makeLimits(windows, checkedAt),
+      });
+      const providers = [current, backup];
+      return AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: current.instanceId, model: "gemini-4-neon" },
+        providers,
+        settings: settingsForProviders(providers),
+        nowMs: NOW,
+        cooldowns: new Map([
+          [AntigravityFailover.antigravityCooldownKey(current.instanceId, "gemini-4-neon"), entry],
+        ]),
+      });
+    };
+
+    // 1. Active 5h session exhaustion (5h = 99.8% @ entry.untilMs) stays locked up to 5h01m,
+    //    even if weekly cycle reset.
+    for (const durationMs of [4 * hourMs, 5 * hourMs + 60_000]) {
+      const untilMs = recordedAtMs + durationMs;
+      const oldWkResetsAt = formatIso(recordedAtMs - 2 * dayMs + 7 * dayMs);
+      const newWkResetsAt = formatIso(recordedAtMs + 2 * 60_000 + 7 * dayMs);
+      for (const wkResetsAt of [oldWkResetsAt, newWkResetsAt]) {
+        const windows = [
+          {
+            id: "gemini-5h",
+            usedPercent: 99.8,
+            resetsAt: formatIso(untilMs),
+            windowDurationMins: 5 * 60,
+          },
+          {
+            id: "gemini-weekly",
+            usedPercent: 30,
+            resetsAt: wkResetsAt,
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ] as const;
+        const current = makeAntigravityProvider("antigravity", {
+          usageLimits: makeLimits(windows, checkedAt),
+        });
+        assert.isNull(
+          AntigravityFailover.selectAntigravityFailoverCandidate({
+            mode: "preflight",
+            projectId: PROJECT_ID,
+            selection: { instanceId: current.instanceId, model: "gemini-4-neon" },
+            providers: [current, backup],
+            settings: settingsForProviders([current, backup]),
+            nowMs: NOW,
+          }),
+        );
+        assert.equal(
+          preflightWithEntry(windows, {
+            recordedAtMs,
+            untilMs,
+            accountEmail: "antigravity@example.com",
+          })?.toInstanceId,
+          backup.instanceId,
+        );
+      }
+    }
+
+    // 2. Hidden 2h throttle while old weekly cycle is running (wk = 30%, cycleStartMs < recordedAtMs,
+    //    5h = 0% or 10%) stays locked.
+    const twoHourUntilMs = recordedAtMs + 2 * hourMs;
+    const oldCycleStartMs = recordedAtMs - 3 * dayMs;
+    const oldCycleWkResetsAt = formatIso(oldCycleStartMs + 7 * dayMs);
+    for (const fiveHourUsed of [0, 10]) {
+      assert.equal(
+        preflightWithEntry(
+          [
+            {
+              id: "gemini-5h",
+              usedPercent: fiveHourUsed,
+              resetsAt: formatIso(twoHourUntilMs + 3 * hourMs),
+              windowDurationMins: 5 * 60,
+            },
+            {
+              id: "gemini-weekly",
+              usedPercent: 30,
+              resetsAt: oldCycleWkResetsAt,
+              windowDurationMins: 7 * 24 * 60,
+            },
+          ],
+          { recordedAtMs, untilMs: twoHourUntilMs, accountEmail: "antigravity@example.com" },
+        )?.toInstanceId,
+        backup.instanceId,
+      );
+    }
+
+    // 3. Late-cycle Ultra upgrade (origDurationMs = 2h, new weekly cycle started AFTER recordedAtMs,
+    //    5h = 5% with resetsAt > entry.untilMs + 60s) clears for both wk > 0% and wk === 0%.
+    const upgradedCycleStartMs = recordedAtMs + 2 * 60_000;
+    const upgradedWkResetsAt = formatIso(upgradedCycleStartMs + 7 * dayMs);
+    const shifted5hResetsAt = formatIso(twoHourUntilMs + 2 * hourMs);
+    for (const wkUsed of [12.5, 0]) {
+      assert.isNull(
+        preflightWithEntry(
+          [
+            {
+              id: "gemini-5h",
+              usedPercent: 5,
+              resetsAt: shifted5hResetsAt,
+              windowDurationMins: 5 * 60,
+            },
+            {
+              id: "gemini-weekly",
+              usedPercent: wkUsed,
+              resetsAt: upgradedWkResetsAt,
+              windowDurationMins: 7 * 24 * 60,
+            },
+          ],
+          { recordedAtMs, untilMs: twoHourUntilMs, accountEmail: "antigravity@example.com" },
+        ),
+      );
+    }
+  });
+
+  it("preserves early-clear safety guardrails for grace window, fallback <= 5m, 7d clamp, and 2099 sentinel", () => {
+    const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+    const minuteMs = 60_000;
+    const hourMs = 60 * minuteMs;
+    const dayMs = 24 * hourMs;
+    const backup = makeAntigravityProvider("antigravity_backup", {
+      usageLimits: makeLimits(
+        [
+          {
+            id: "gemini-5h",
+            usedPercent: 5,
+            resetsAt: formatIso(NOW + 4 * hourMs),
+            windowDurationMins: 5 * 60,
+          },
+          {
+            id: "gemini-weekly",
+            usedPercent: 10,
+            resetsAt: formatIso(NOW + 4 * dayMs),
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+        formatIso(NOW - minuteMs),
+      ),
+    });
+
+    const assertStaysLocked = (input: {
+      readonly recordedAtMs: number;
+      readonly untilMs: number;
+      readonly checkedAtMs: number;
+      readonly wkResetsAt: string;
+    }) => {
+      const current = makeAntigravityProvider("antigravity", {
+        usageLimits: makeLimits(
+          [
+            {
+              id: "gemini-5h",
+              usedPercent: 0,
+              resetsAt: formatIso(input.checkedAtMs + 5 * hourMs),
+              windowDurationMins: 5 * 60,
+            },
+            {
+              id: "gemini-weekly",
+              usedPercent: 15,
+              resetsAt: input.wkResetsAt,
+              windowDurationMins: 7 * 24 * 60,
+            },
+          ],
+          formatIso(input.checkedAtMs),
+        ),
+      });
+      const providers = [current, backup];
+      assert.equal(
+        AntigravityFailover.selectAntigravityFailoverCandidate({
+          mode: "preflight",
+          projectId: PROJECT_ID,
+          selection: { instanceId: current.instanceId, model: "gemini-4-neon" },
+          providers,
+          settings: settingsForProviders(providers),
+          nowMs: NOW,
+          cooldowns: new Map([
+            [
+              AntigravityFailover.antigravityCooldownKey(current.instanceId, "gemini-4-neon"),
+              {
+                recordedAtMs: input.recordedAtMs,
+                untilMs: input.untilMs,
+                accountEmail: "antigravity@example.com",
+              },
+            ],
+          ]),
+        })?.toInstanceId,
+        backup.instanceId,
+      );
+    };
+
+    // 1. Grace window < 60s stays locked even when a fresh weekly cycle started after recordedAtMs.
+    const graceWkResetsAt = formatIso(NOW - 1_000 + 7 * dayMs);
+    assertStaysLocked({
+      recordedAtMs: NOW - 60_000,
+      checkedAtMs: NOW - 1_000,
+      untilMs: NOW - 60_000 + 2 * dayMs,
+      wkResetsAt: graceWkResetsAt,
+    });
+    // Positive control: the exact same snapshot clears once checkedAtMs reaches the 60s grace boundary.
+    {
+      const currentAtGrace = makeAntigravityProvider("antigravity", {
+        usageLimits: makeLimits(
+          [
+            {
+              id: "gemini-5h",
+              usedPercent: 0,
+              resetsAt: formatIso(NOW + 5 * hourMs),
+              windowDurationMins: 5 * 60,
+            },
+            {
+              id: "gemini-weekly",
+              usedPercent: 15,
+              resetsAt: graceWkResetsAt,
+              windowDurationMins: 7 * 24 * 60,
+            },
+          ],
+          formatIso(NOW),
+        ),
+      });
+      const providersAtGrace = [currentAtGrace, backup];
+      assert.equal(
+        AntigravityFailover.selectAntigravityFailoverCandidate({
+          mode: "preflight",
+          projectId: PROJECT_ID,
+          selection: { instanceId: currentAtGrace.instanceId, model: "gemini-4-neon" },
+          providers: providersAtGrace,
+          settings: settingsForProviders(providersAtGrace),
+          nowMs: NOW,
+          cooldowns: new Map([
+            [
+              AntigravityFailover.antigravityCooldownKey(
+                currentAtGrace.instanceId,
+                "gemini-4-neon",
+              ),
+              {
+                recordedAtMs: NOW - 60_000,
+                untilMs: NOW - 60_000 + 2 * dayMs,
+                accountEmail: "antigravity@example.com",
+              },
+            ],
+          ]),
+        }),
+        null,
+      );
+    }
+
+    // 2. Fallback <= 5m cooldown with wk > 0% stays locked even when wk started after recordedAtMs + 60s.
+    const fallbackRecordedAtMs = NOW - 2 * minuteMs;
+    assertStaysLocked({
+      recordedAtMs: fallbackRecordedAtMs,
+      checkedAtMs: NOW - 1_000,
+      untilMs: fallbackRecordedAtMs + 5 * minuteMs,
+      wkResetsAt: formatIso(fallbackRecordedAtMs + 2 * minuteMs + 7 * dayMs),
+    });
+
+    // 3. 7-day clamped cooldown (origDurationMs >= 7d) with wk > 0% stays locked.
+    assertStaysLocked({
+      recordedAtMs: NOW - 2 * hourMs,
+      checkedAtMs: NOW - 1_000,
+      untilMs: NOW - 2 * hourMs + 7 * dayMs,
+      wkResetsAt: formatIso(NOW - 1_000 + 7 * dayMs),
+    });
+
+    // 4. Synthetic far-future sentinel (2099-01-01) with wk > 0% stays locked.
+    assertStaysLocked({
+      recordedAtMs: NOW - 2 * hourMs,
+      checkedAtMs: NOW - 1_000,
+      untilMs: NOW - 2 * hourMs + 2 * dayMs,
+      wkResetsAt: FUTURE_RESET,
+    });
+  });
+
+  it("enforces unified cycle-start and session-anchor checks across 24h, 5h02m lag, 2099 session sentinel, 15s skew, and Dec-8 Ultra upgrades", () => {
+    const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+    const minuteMs = 60_000;
+    const hourMs = 60 * minuteMs;
+    const dayMs = 24 * hourMs;
+
+    const runPreflight = (input: {
+      readonly nowMs: number;
+      readonly checkedAtMs: number;
+      readonly recordedAtMs: number;
+      readonly untilMs: number;
+      readonly windows: Parameters<typeof makeLimits>[0];
+    }) => {
+      const backup = makeAntigravityProvider("antigravity_backup", {
+        checkedAt: formatIso(input.checkedAtMs),
+        usageLimits: makeLimits(
+          [
+            {
+              id: "gemini-5h",
+              usedPercent: 5,
+              resetsAt: formatIso(input.nowMs + 4 * hourMs),
+              windowDurationMins: 5 * 60,
+            },
+            {
+              id: "gemini-weekly",
+              usedPercent: 10,
+              resetsAt: formatIso(input.nowMs + 4 * dayMs),
+              windowDurationMins: 7 * 24 * 60,
+            },
+          ],
+          formatIso(input.checkedAtMs),
+        ),
+      });
+      const current = makeAntigravityProvider("antigravity", {
+        checkedAt: formatIso(input.checkedAtMs),
+        usageLimits: makeLimits(input.windows, formatIso(input.checkedAtMs)),
+      });
+      const providers = [current, backup];
+      const settings = settingsForProviders(providers);
+      return {
+        backupId: backup.instanceId,
+        withoutCooldown: AntigravityFailover.selectAntigravityFailoverCandidate({
+          mode: "preflight",
+          projectId: PROJECT_ID,
+          selection: { instanceId: current.instanceId, model: "gemini-4-neon" },
+          providers,
+          settings,
+          nowMs: input.nowMs,
+        }),
+        withCooldown: AntigravityFailover.selectAntigravityFailoverCandidate({
+          mode: "preflight",
+          projectId: PROJECT_ID,
+          selection: { instanceId: current.instanceId, model: "gemini-4-neon" },
+          providers,
+          settings,
+          nowMs: input.nowMs,
+          cooldowns: new Map([
+            [
+              AntigravityFailover.antigravityCooldownKey(current.instanceId, "gemini-4-neon"),
+              {
+                recordedAtMs: input.recordedAtMs,
+                untilMs: input.untilMs,
+                accountEmail: "antigravity@example.com",
+              },
+            ],
+          ]),
+        }),
+      };
+    };
+
+    // 1. Non-weekly 24h cooldown on Day 2 of an already-running weekly cycle stays locked.
+    const day2RecordedAtMs = NOW - 2 * hourMs;
+    const day2Result = runPreflight({
+      nowMs: NOW,
+      checkedAtMs: NOW - minuteMs,
+      recordedAtMs: day2RecordedAtMs,
+      untilMs: day2RecordedAtMs + 24 * hourMs,
+      windows: [
+        {
+          id: "gemini-5h",
+          usedPercent: 5,
+          resetsAt: formatIso(day2RecordedAtMs + 26 * hourMs),
+          windowDurationMins: 5 * 60,
+        },
+        {
+          id: "gemini-weekly",
+          usedPercent: 30,
+          resetsAt: formatIso(day2RecordedAtMs - 2 * dayMs + 7 * dayMs),
+          windowDurationMins: 7 * 24 * 60,
+        },
+      ],
+    });
+    assert.equal(day2Result.withCooldown?.toInstanceId, day2Result.backupId);
+
+    // 2. 5h session exhaustion with 2-minute local clock lag (origDurationMs = 5h02m) stays locked
+    //    even if weekly is on a brand-new cycle.
+    const lagRecordedAtMs = NOW - 10 * minuteMs;
+    const lagUntilMs = lagRecordedAtMs + 5 * hourMs + 2 * minuteMs;
+    const lagResult = runPreflight({
+      nowMs: NOW,
+      checkedAtMs: NOW - minuteMs,
+      recordedAtMs: lagRecordedAtMs,
+      untilMs: lagUntilMs,
+      windows: [
+        {
+          id: "gemini-5h",
+          usedPercent: 99.8,
+          resetsAt: formatIso(lagUntilMs),
+          windowDurationMins: 5 * 60,
+        },
+        {
+          id: "gemini-weekly",
+          usedPercent: 30,
+          resetsAt: formatIso(lagRecordedAtMs + 2 * minuteMs + 7 * dayMs),
+          windowDurationMins: 7 * 24 * 60,
+        },
+      ],
+    });
+    assert.isNull(lagResult.withoutCooldown);
+    assert.equal(lagResult.withCooldown?.toInstanceId, lagResult.backupId);
+
+    // 3. Session window with synthetic far-future sentinel 2099-01-01 (5h = 10%) stays locked
+    //    even when weekly cycle is brand new.
+    const sentinelRecordedAtMs = NOW - 2 * hourMs;
+    const sentinelResult = runPreflight({
+      nowMs: NOW,
+      checkedAtMs: NOW - minuteMs,
+      recordedAtMs: sentinelRecordedAtMs,
+      untilMs: sentinelRecordedAtMs + 2 * dayMs,
+      windows: [
+        {
+          id: "gemini-5h",
+          usedPercent: 10,
+          resetsAt: FUTURE_RESET,
+          windowDurationMins: 5 * 60,
+        },
+        {
+          id: "gemini-weekly",
+          usedPercent: 15,
+          resetsAt: formatIso(sentinelRecordedAtMs + 2 * minuteMs + 7 * dayMs),
+          windowDurationMins: 7 * 24 * 60,
+        },
+      ],
+    });
+    assert.equal(sentinelResult.withCooldown?.toInstanceId, sentinelResult.backupId);
+
+    // 4. Short-duration (2h) cooldown with cycleStartMs = recordedAtMs + 15s (within +60s tolerance) stays locked.
+    const skewRecordedAtMs = NOW - 10 * minuteMs;
+    const skewUntilMs = skewRecordedAtMs + 2 * hourMs;
+    const skewResult = runPreflight({
+      nowMs: NOW,
+      checkedAtMs: NOW - minuteMs,
+      recordedAtMs: skewRecordedAtMs,
+      untilMs: skewUntilMs,
+      windows: [
+        {
+          id: "gemini-5h",
+          usedPercent: 5,
+          resetsAt: formatIso(skewUntilMs + 2 * hourMs),
+          windowDurationMins: 5 * 60,
+        },
+        {
+          id: "gemini-weekly",
+          usedPercent: 15,
+          resetsAt: formatIso(skewRecordedAtMs + 15_000 + 7 * dayMs),
+          windowDurationMins: 7 * 24 * 60,
+        },
+      ],
+    });
+    assert.equal(skewResult.withCooldown?.toInstanceId, skewResult.backupId);
+
+    // 5. Stale weekly Ultra lock (untilMs = Dec 10, wk = 41.7% @ Dec 12, cycleStartMs >= recordedAtMs - 5m)
+    //    clears cleanly when Dec 8 has a healthy 5h = 5% resetting Dec 8 + 4h (2 days before untilMs).
+    const dec8NowMs = Date.parse("2026-12-08T09:00:00.000Z");
+    const dec8CheckedAtMs = Date.parse("2026-12-08T08:58:00.000Z");
+    const dec5CycleStartMs = Date.parse("2026-12-05T10:00:00.000Z");
+    const dec10UntilMs = Date.parse("2026-12-10T10:00:00.000Z");
+    const dec12WkResetsAt = formatIso(dec5CycleStartMs + 7 * dayMs);
+    const dec8FiveHourResetsAt = formatIso(dec8NowMs + 4 * hourMs);
+    for (const ultraRecordedAtMs of [
+      Date.parse("2026-12-05T09:30:00.000Z"),
+      dec5CycleStartMs + 2 * minuteMs,
+    ]) {
+      const ultraResult = runPreflight({
+        nowMs: dec8NowMs,
+        checkedAtMs: dec8CheckedAtMs,
+        recordedAtMs: ultraRecordedAtMs,
+        untilMs: dec10UntilMs,
+        windows: [
+          {
+            id: "gemini-5h",
+            usedPercent: 5,
+            resetsAt: dec8FiveHourResetsAt,
+            windowDurationMins: 5 * 60,
+          },
+          {
+            id: "gemini-weekly",
+            usedPercent: 41.7,
+            resetsAt: dec12WkResetsAt,
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+      });
+      assert.isNull(ultraResult.withCooldown);
+    }
+  });
+
+  it("fails closed when provider checkedAt jumps ahead of nowMs by more than 60s (backward clock jump)", () => {
+    const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+    const minuteMs = 60_000;
+    const hourMs = 60 * minuteMs;
+    const dayMs = 24 * hourMs;
+    const recordedAtMs = NOW - 2 * hourMs;
+    const untilMs = NOW + 2 * dayMs;
+    const futureCheckedAtMs = NOW + 10 * minuteMs;
+
+    const backup = makeAntigravityProvider("antigravity_backup", {
+      usageLimits: makeLimits(
+        [
+          {
+            id: "gemini-5h",
+            usedPercent: 5,
+            resetsAt: formatIso(NOW + 4 * hourMs),
+            windowDurationMins: 5 * 60,
+          },
+          {
+            id: "gemini-weekly",
+            usedPercent: 10,
+            resetsAt: formatIso(NOW + 4 * dayMs),
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+        formatIso(NOW - minuteMs),
+      ),
+    });
+
+    const runWithCheckedAt = (checkedAtMs: number, windows: Parameters<typeof makeLimits>[0]) => {
+      const current = makeAntigravityProvider("antigravity", {
+        checkedAt: formatIso(checkedAtMs),
+        usageLimits: makeLimits(windows, formatIso(checkedAtMs)),
+      });
+      const providers = [current, backup];
+      return AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: current.instanceId, model: "gemini-4-neon" },
+        providers,
+        settings: settingsForProviders(providers),
+        nowMs: NOW,
+        cooldowns: new Map([
+          [
+            AntigravityFailover.antigravityCooldownKey(current.instanceId, "gemini-4-neon"),
+            { recordedAtMs, untilMs, accountEmail: "antigravity@example.com" },
+          ],
+        ]),
+      });
+    };
+
+    const zeroUsedWindows = [
+      {
+        id: "gemini-5h",
+        usedPercent: 0,
+        resetsAt: formatIso(futureCheckedAtMs + 5 * hourMs),
+        windowDurationMins: 5 * 60,
+      },
+      {
+        id: "gemini-weekly",
+        usedPercent: 0,
+        resetsAt: formatIso(futureCheckedAtMs + 7 * dayMs),
+        windowDurationMins: 7 * 24 * 60,
+      },
+    ] as const;
+    assert.equal(
+      runWithCheckedAt(futureCheckedAtMs, zeroUsedWindows)?.toInstanceId,
+      backup.instanceId,
+    );
+    assert.isNull(runWithCheckedAt(NOW - minuteMs, zeroUsedWindows));
+
+    const freshWeeklyWindows = [
+      {
+        id: "gemini-5h",
+        usedPercent: 5,
+        resetsAt: formatIso(NOW + 4 * hourMs),
+        windowDurationMins: 5 * 60,
+      },
+      {
+        id: "gemini-weekly",
+        usedPercent: 15,
+        resetsAt: formatIso(recordedAtMs + 2 * minuteMs + 7 * dayMs),
+        windowDurationMins: 7 * 24 * 60,
+      },
+    ] as const;
+    assert.equal(
+      runWithCheckedAt(futureCheckedAtMs, freshWeeklyWindows)?.toInstanceId,
+      backup.instanceId,
+    );
+    assert.isNull(runWithCheckedAt(NOW - minuteMs, freshWeeklyWindows));
+  });
+
+  it("evaluates mixed active and expired windows at checkedAtMs when no fresh probe exists after window expiry", () => {
+    const recordedAtMs = Date.parse("2026-11-21T10:50:00.000Z");
+    const untilMs = Date.parse("2026-11-21T12:50:00.000Z");
+    const checkedAt = "2026-11-21T10:59:10.000Z";
+    const weeklyResetsAt = "2026-11-21T11:00:00.000Z";
+    const nowMs = Date.parse("2026-11-21T11:00:05.000Z");
+
+    const backup = makeAntigravityProvider("antigravity_backup", {
+      checkedAt,
+      usageLimits: makeLimits(
+        [
+          {
+            id: "gemini-5h",
+            usedPercent: 5,
+            resetsAt: "2026-11-21T15:00:00.000Z",
+            windowDurationMins: 5 * 60,
+          },
+          {
+            id: "gemini-weekly",
+            usedPercent: 10,
+            resetsAt: "2026-11-25T11:00:00.000Z",
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+        checkedAt,
+      ),
+    });
+
+    for (const weeklyUsedPercent of [85, 100]) {
+      const current = makeAntigravityProvider("antigravity", {
+        checkedAt,
+        usageLimits: {
+          checkedAt,
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "gemini-5h",
+              usedPercent: 0,
+            },
+            {
+              id: "gemini-weekly",
+              kind: "weekly",
+              label: "gemini-weekly",
+              usedPercent: weeklyUsedPercent,
+              resetsAt: weeklyResetsAt,
+              windowDurationMins: 7 * 24 * 60,
+            },
+          ],
+        },
+      });
+      const providers = [current, backup];
+      const settings = settingsForProviders(providers);
+
+      // Without the cooldown entry, gemini-weekly is already expired at nowMs = 11:00:05.
+      assert.isNull(
+        AntigravityFailover.selectAntigravityFailoverCandidate({
+          mode: "preflight",
+          projectId: PROJECT_ID,
+          selection: { instanceId: current.instanceId, model: "gemini-4-neon" },
+          providers,
+          settings,
+          nowMs,
+        }),
+      );
+
+      // With the 2h cooldown entry, evaluation at checkedAtMs (10:59:10) sees active weekly usage
+      // and keeps the cooldown locked instead of dropping to 0% after 11:00:00 without a new probe.
+      assert.equal(
+        AntigravityFailover.selectAntigravityFailoverCandidate({
+          mode: "preflight",
+          projectId: PROJECT_ID,
+          selection: { instanceId: current.instanceId, model: "gemini-4-neon" },
+          providers,
+          settings,
+          nowMs,
+          cooldowns: new Map([
+            [
+              AntigravityFailover.antigravityCooldownKey(current.instanceId, "gemini-4-neon"),
+              { recordedAtMs, untilMs, accountEmail: "antigravity@example.com" },
+            ],
+          ]),
+        })?.toInstanceId,
+        backup.instanceId,
+      );
+    }
+  });
+
+  it("selects and ranks gemini-4-carbon candidates using umbrella gemini-5h and gemini-weekly windows", () => {
+    const models = [
+      makeAntigravityModel("gemini-4-neon", ["low", "medium", "high", "xhigh"]),
+      makeAntigravityModel("gemini-4-carbon", ["low", "medium", "high"]),
+    ];
+    const currentExhausted = makeAntigravityProvider("antigravity", {
+      models,
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 20 },
+        { id: "gemini-weekly", usedPercent: 100 },
+      ]),
+    });
+    const exhaustedWeeklyCandidate = makeAntigravityProvider("antigravity_wk_100", {
+      models,
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 0 },
+        { id: "gemini-weekly", usedPercent: 100 },
+      ]),
+    });
+    const highWeeklyCandidate = makeAntigravityProvider("antigravity_high_wk", {
+      models,
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 0 },
+        { id: "gemini-weekly", usedPercent: 92 },
+      ]),
+    });
+    const higher5hCandidate = makeAntigravityProvider("antigravity_high_5h", {
+      models,
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 55 },
+        { id: "gemini-weekly", usedPercent: 20 },
+      ]),
+    });
+    const lowerUsageCandidate = makeAntigravityProvider("antigravity_low", {
+      models,
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 15 },
+        { id: "gemini-weekly", usedPercent: 40 },
+      ]),
+    });
+    const providers = [
+      currentExhausted,
+      exhaustedWeeklyCandidate,
+      highWeeklyCandidate,
+      higher5hCandidate,
+      lowerUsageCandidate,
+    ];
+    const settings = settingsForProviders(providers);
+
+    // Switches away from 100% weekly account and picks lowest 5h usage within weekly < 90% band.
+    const firstPick = AntigravityFailover.selectAntigravityFailoverCandidate({
+      mode: "preflight",
+      projectId: PROJECT_ID,
+      selection: { instanceId: currentExhausted.instanceId, model: "gemini-4-carbon" },
+      providers,
+      settings,
+      nowMs: NOW,
+    });
+    assert.equal(firstPick?.toInstanceId, lowerUsageCandidate.instanceId);
+
+    // Next rank within weekly < 90% band beats weekly >= 90% even when 5h is higher.
+    const secondPick = AntigravityFailover.selectAntigravityFailoverCandidate({
+      mode: "failover",
+      projectId: PROJECT_ID,
+      selection: { instanceId: currentExhausted.instanceId, model: "gemini-4-carbon" },
+      triedInstanceIds: new Set([lowerUsageCandidate.instanceId]),
+      providers,
+      settings,
+      nowMs: NOW,
+    });
+    assert.equal(secondPick?.toInstanceId, higher5hCandidate.instanceId);
+
+    // Weekly >= 90% still beats 100%-exhausted weekly (which is excluded).
+    const thirdPick = AntigravityFailover.selectAntigravityFailoverCandidate({
+      mode: "failover",
+      projectId: PROJECT_ID,
+      selection: { instanceId: currentExhausted.instanceId, model: "gemini-4-carbon" },
+      triedInstanceIds: new Set([lowerUsageCandidate.instanceId, higher5hCandidate.instanceId]),
+      providers,
+      settings,
+      nowMs: NOW,
+    });
+    assert.equal(thirdPick?.toInstanceId, highWeeklyCandidate.instanceId);
+
+    // Non-exhausted umbrella windows stay on current for gemini-4-carbon.
+    const healthyCurrent = makeAntigravityProvider("antigravity", {
+      models,
+      usageLimits: makeLimits([
+        { id: "gemini-5h", usedPercent: 20 },
+        { id: "gemini-weekly", usedPercent: 40 },
+      ]),
+    });
+    assert.isNull(
+      AntigravityFailover.selectAntigravityFailoverCandidate({
+        mode: "preflight",
+        projectId: PROJECT_ID,
+        selection: { instanceId: healthyCurrent.instanceId, model: "gemini-4-carbon" },
+        providers: [healthyCurrent, lowerUsageCandidate],
+        settings: settingsForProviders([healthyCurrent, lowerUsageCandidate]),
+        nowMs: NOW,
+      }),
+    );
+  });
 });
 
 describe("AntigravityFailover layer persistence, load spreading, and LRU", () => {
@@ -1377,6 +2272,719 @@ describe("AntigravityFailover layer persistence, load spreading, and LRU", () =>
         }).pipe(Effect.provide(failoverLayer));
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
+
+  it.effect(
+    "auto-clears stale Ultra gemini and gemini-carbon cooldowns on layer startup including warm-ACP races while preserving valid locks on disk",
+    () =>
+      Effect.gen(function* () {
+        const bootNowMs = Date.parse("2026-12-08T09:00:00.000Z");
+        yield* TestClock.setTime(bootNowMs);
+        const { fs, path, configLayer, cooldownsFilePath } = yield* makeCooldownConfig(
+          process.cwd(),
+          "t3-agy-failover-boot-sweep-",
+        );
+
+        const models = [
+          makeAntigravityModel("gemini-4-neon", ["low", "medium", "high", "xhigh"]),
+          makeAntigravityModel("gemini-4-carbon", ["low", "medium", "high"]),
+          makeAntigravityModel("claude-opus-5-5", ["low", "medium", "high"]),
+        ];
+        const checkedAt = "2026-12-08T08:58:00.000Z";
+        const fiveHourResetsAt = "2026-12-08T13:58:00.000Z";
+        const ultraWkResetsAt = "2026-12-12T10:00:00.000Z";
+        const ultraCycleStartMs = Date.parse("2026-12-05T10:00:00.000Z");
+        const validWkResetsAt = "2026-12-10T10:00:00.000Z";
+
+        const antigravity = makeAntigravityProvider("antigravity", {
+          models,
+          usageLimits: makeLimits(
+            [
+              {
+                id: "gemini-5h",
+                usedPercent: 12,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+              },
+              {
+                id: "gemini-weekly",
+                usedPercent: 41.7,
+                resetsAt: ultraWkResetsAt,
+                windowDurationMins: 7 * 24 * 60,
+              },
+              {
+                id: "3p-5h",
+                usedPercent: 0,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+              },
+              {
+                id: "3p-weekly",
+                usedPercent: 10,
+                resetsAt: ultraWkResetsAt,
+                windowDurationMins: 7 * 24 * 60,
+              },
+            ],
+            checkedAt,
+          ),
+        });
+        const antigravity20 = makeAntigravityProvider("antigravity_20", {
+          models,
+          usageLimits: makeLimits(
+            [
+              {
+                id: "gemini-5h",
+                usedPercent: 0,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+              },
+              {
+                id: "gemini-weekly",
+                usedPercent: 0.06,
+                resetsAt: ultraWkResetsAt,
+                windowDurationMins: 7 * 24 * 60,
+              },
+              {
+                id: "3p-5h",
+                usedPercent: 0,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+              },
+              {
+                id: "3p-weekly",
+                usedPercent: 0,
+                resetsAt: ultraWkResetsAt,
+                windowDurationMins: 7 * 24 * 60,
+              },
+            ],
+            checkedAt,
+          ),
+        });
+        const antigravity15 = makeAntigravityProvider("antigravity_15", {
+          models,
+          usageLimits: makeLimits(
+            [
+              {
+                id: "gemini-5h",
+                usedPercent: 12.34,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+              },
+              {
+                id: "gemini-weekly",
+                usedPercent: 99.49,
+                resetsAt: validWkResetsAt,
+                windowDurationMins: 7 * 24 * 60,
+              },
+              {
+                id: "3p-5h",
+                usedPercent: 12.34,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+              },
+              {
+                id: "3p-weekly",
+                usedPercent: 99.49,
+                resetsAt: validWkResetsAt,
+                windowDurationMins: 7 * 24 * 60,
+              },
+            ],
+            checkedAt,
+          ),
+        });
+
+        const providers = [antigravity, antigravity20, antigravity15];
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(providers);
+
+        const staleUltraEntry = {
+          recordedAtMs: Date.parse("2026-12-05T09:30:00.000Z"),
+          untilMs: Date.parse("2026-12-10T10:00:00.000Z"),
+          accountEmail: "antigravity@example.com",
+        };
+        const warmAcpRaceEntry = {
+          // Recorded ~52s AFTER new weekly cycle started on Dec 5, with old cycle's Dec 8 reset.
+          recordedAtMs: ultraCycleStartMs + 52_000,
+          untilMs: Date.parse("2026-12-08T18:00:00.000Z"),
+          accountEmail: "antigravity_20@example.com",
+        };
+        const validFractionalEntry = {
+          recordedAtMs: Date.parse(checkedAt) - 110 * 60_000,
+          untilMs: Date.parse(validWkResetsAt),
+          accountEmail: "antigravity_15@example.com",
+        };
+        const validClaudeEntry = {
+          recordedAtMs: Date.parse(checkedAt) - 110 * 60_000,
+          untilMs: Date.parse(validWkResetsAt),
+          accountEmail: "antigravity_15@example.com",
+        };
+
+        const seededEntries = {
+          [AntigravityFailover.antigravityCooldownKey(antigravity.instanceId, "gemini-4-neon")]:
+            staleUltraEntry,
+          [AntigravityFailover.antigravityCooldownKey(antigravity.instanceId, "gemini-4-carbon")]:
+            staleUltraEntry,
+          [AntigravityFailover.antigravityCooldownKey(antigravity20.instanceId, "gemini-4-neon")]:
+            warmAcpRaceEntry,
+          [AntigravityFailover.antigravityCooldownKey(antigravity20.instanceId, "gemini-4-carbon")]:
+            warmAcpRaceEntry,
+          [AntigravityFailover.antigravityCooldownKey(antigravity15.instanceId, "gemini-4-neon")]:
+            validFractionalEntry,
+          [AntigravityFailover.antigravityCooldownKey(antigravity15.instanceId, "claude-opus-5-5")]:
+            validClaudeEntry,
+        };
+        yield* fs.makeDirectory(path.dirname(cooldownsFilePath), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          cooldownsFilePath,
+          `${JSON.stringify({ version: 1, entries: seededEntries }, null, 2)}\n`,
+        );
+
+        const failoverLayer = AntigravityFailover.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              makeRegistryLayer(providersRef),
+              ServerSettingsService.layerTest(settingsForProviders(providers)),
+              configLayer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+
+          // Layer startup alone sweeps stale gemini + gemini-carbon locks and persists removal to disk.
+          const persistedOnBoot = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+          assert.deepEqual(Object.keys(persistedOnBoot.entries).toSorted(), [
+            AntigravityFailover.antigravityCooldownKey(antigravity15.instanceId, "claude-opus-5-5"),
+            AntigravityFailover.antigravityCooldownKey(antigravity15.instanceId, "gemini-4-neon"),
+          ]);
+          assert.deepEqual(
+            persistedOnBoot.entries[
+              AntigravityFailover.antigravityCooldownKey(antigravity15.instanceId, "gemini-4-neon")
+            ],
+            validFractionalEntry,
+          );
+          assert.deepEqual(
+            persistedOnBoot.entries[
+              AntigravityFailover.antigravityCooldownKey(
+                antigravity15.instanceId,
+                "claude-opus-5-5",
+              )
+            ],
+            validClaudeEntry,
+          );
+
+          // Both cleared Ultra accounts can serve gemini-4-neon and gemini-4-carbon without failover.
+          for (const instanceId of [antigravity.instanceId, antigravity20.instanceId]) {
+            for (const model of ["gemini-4-neon", "gemini-4-carbon"] as const) {
+              assert.isNull(
+                yield* failover.preflightSelection({
+                  projectId: PROJECT_ID,
+                  selection: { instanceId, model },
+                }),
+              );
+            }
+          }
+
+          // Valid antigravity_15 locks stay active and fail over to the lowest-usage cleared account.
+          assert.equal(
+            (yield* failover.preflightSelection({
+              projectId: PROJECT_ID,
+              selection: { instanceId: antigravity15.instanceId, model: "gemini-4-neon" },
+            }))?.toInstanceId,
+            antigravity20.instanceId,
+          );
+          assert.equal(
+            (yield* failover.preflightSelection({
+              projectId: PROJECT_ID,
+              selection: { instanceId: antigravity15.instanceId, model: "claude-opus-5-5" },
+            }))?.toInstanceId,
+            antigravity20.instanceId,
+          );
+        }).pipe(Effect.provide(failoverLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "retains initialRecordedAtMs across shorter hits so 7d-clamped cooldowns stay locked on fresh weekly resets",
+    () =>
+      Effect.gen(function* () {
+        const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+        const minuteMs = 60_000;
+        const hourMs = 60 * minuteMs;
+        const dayMs = 24 * hourMs;
+        const t0 = NOW;
+        yield* TestClock.setTime(t0);
+
+        const { fs, configLayer, cooldownsFilePath } = yield* makeCooldownConfig(
+          process.cwd(),
+          "t3-agy-failover-r1b-monotonic-",
+        );
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeAntigravityProvider("antigravity", {
+            checkedAt: formatIso(t0 - 5 * minuteMs),
+            usageLimits: {
+              checkedAt: formatIso(t0 - 5 * minuteMs),
+              windows: [],
+              unavailable: { reason: "probeFailed" },
+            },
+          }),
+          makeAntigravityProvider("antigravity_2", {
+            checkedAt: formatIso(t0 - 5 * minuteMs),
+            usageLimits: makeLimits(
+              [{ id: "3p-5h", usedPercent: 10 }],
+              formatIso(t0 - 5 * minuteMs),
+            ),
+          }),
+        ]);
+        const initialProviders = yield* Ref.get(providersRef);
+        const makeFailoverLayer = () =>
+          AntigravityFailover.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                makeRegistryLayer(providersRef),
+                ServerSettingsService.layerTest(settingsForProviders(initialProviders)),
+                configLayer,
+              ),
+            ),
+          );
+
+        const selection = {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "claude-opus-5-5",
+        };
+        const cooldownKey = AntigravityFailover.antigravityCooldownKey(
+          selection.instanceId,
+          selection.model,
+        );
+
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          yield* failover.recordQuotaExhausted({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            resetAt: formatIso(t0 + 10 * dayMs),
+          });
+
+          yield* TestClock.adjust("5 seconds");
+          yield* failover.recordQuotaExhausted({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            resetAt: null,
+          });
+
+          const persistedAfterSecondHit = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+          assert.deepEqual(persistedAfterSecondHit.entries[cooldownKey], {
+            untilMs: t0 + 7 * dayMs,
+            recordedAtMs: t0 + 5_000,
+            initialRecordedAtMs: t0,
+            accountEmail: "antigravity@example.com",
+          });
+
+          yield* TestClock.adjust("2 minutes");
+          const freshProbeMs = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+          const freshProbeIso = formatIso(freshProbeMs);
+          yield* Ref.update(providersRef, (providers) =>
+            providers.map((provider) =>
+              provider.instanceId === selection.instanceId
+                ? {
+                    ...provider,
+                    checkedAt: freshProbeIso,
+                    usageLimits: makeLimits(
+                      [
+                        {
+                          id: "3p-5h",
+                          usedPercent: 10,
+                          resetsAt: formatIso(freshProbeMs + 5 * hourMs),
+                          windowDurationMins: 5 * 60,
+                        },
+                        {
+                          id: "3p-weekly",
+                          usedPercent: 15,
+                          resetsAt: formatIso(freshProbeMs + 7 * dayMs),
+                          windowDurationMins: 7 * 24 * 60,
+                        },
+                      ],
+                      freshProbeIso,
+                    ),
+                  }
+                : provider,
+            ),
+          );
+
+          assert.equal(
+            (yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }))
+              ?.toInstanceId,
+            ProviderInstanceId.make("antigravity_2"),
+          );
+        }).pipe(Effect.provide(makeFailoverLayer()));
+
+        // Restarting also retains initialRecordedAtMs and keeps the 7d-clamped cooldown locked.
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+          const persistedAfterRestart = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+          assert.equal(persistedAfterRestart.entries[cooldownKey]?.initialRecordedAtMs, t0);
+          assert.equal(persistedAfterRestart.entries[cooldownKey]?.recordedAtMs, t0 + 5_000);
+          assert.equal(
+            (yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }))
+              ?.toInstanceId,
+            ProviderInstanceId.make("antigravity_2"),
+          );
+        }).pipe(Effect.provide(makeFailoverLayer()));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "does not merge a new 2h cooldown into a stale pre-upgrade weekly cooldown during recordQuotaExhausted",
+    () =>
+      Effect.gen(function* () {
+        const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+        const minuteMs = 60_000;
+        const hourMs = 60 * minuteMs;
+        const bootNowMs = Date.parse("2026-12-08T09:00:00.000Z");
+        yield* TestClock.setTime(bootNowMs);
+
+        const { fs, path, configLayer, cooldownsFilePath } = yield* makeCooldownConfig(
+          process.cwd(),
+          "t3-agy-failover-r1b-stale-merge-",
+        );
+        const staleRecordedAtMs = Date.parse("2026-12-05T09:30:00.000Z");
+        const staleUntilMs = Date.parse("2026-12-10T10:00:00.000Z");
+        const bootCheckedAt = "2026-12-08T08:58:00.000Z";
+        const fiveHourResetsAt = "2026-12-08T13:00:00.000Z";
+        const upgradedWkResetsAt = "2026-12-12T10:00:00.000Z";
+
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeAntigravityProvider("antigravity", {
+            checkedAt: bootCheckedAt,
+            usageLimits: makeLimits(
+              [
+                {
+                  id: "gemini-5h",
+                  usedPercent: 10,
+                  resetsAt: fiveHourResetsAt,
+                  windowDurationMins: 5 * 60,
+                },
+                {
+                  id: "gemini-weekly",
+                  usedPercent: 100,
+                  resetsAt: "2026-12-10T10:00:00.000Z",
+                  windowDurationMins: 7 * 24 * 60,
+                },
+              ],
+              bootCheckedAt,
+            ),
+          }),
+          makeAntigravityProvider("antigravity_2", {
+            checkedAt: bootCheckedAt,
+            usageLimits: makeLimits(
+              [
+                {
+                  id: "gemini-5h",
+                  usedPercent: 5,
+                  resetsAt: fiveHourResetsAt,
+                  windowDurationMins: 5 * 60,
+                },
+                {
+                  id: "gemini-weekly",
+                  usedPercent: 10,
+                  resetsAt: upgradedWkResetsAt,
+                  windowDurationMins: 7 * 24 * 60,
+                },
+              ],
+              bootCheckedAt,
+            ),
+          }),
+        ]);
+        const initialProviders = yield* Ref.get(providersRef);
+        const selection = {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-neon",
+        };
+        const cooldownKey = AntigravityFailover.antigravityCooldownKey(
+          selection.instanceId,
+          selection.model,
+        );
+
+        yield* fs.makeDirectory(path.dirname(cooldownsFilePath), { recursive: true });
+        yield* fs.writeFileString(
+          cooldownsFilePath,
+          `${JSON.stringify(
+            {
+              version: 1,
+              entries: {
+                [cooldownKey]: {
+                  recordedAtMs: staleRecordedAtMs,
+                  untilMs: staleUntilMs,
+                  accountEmail: "antigravity@example.com",
+                },
+              },
+            },
+            null,
+            2,
+          )}\n`,
+        );
+
+        const failoverLayer = AntigravityFailover.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              makeRegistryLayer(providersRef),
+              ServerSettingsService.layerTest(settingsForProviders(initialProviders)),
+              configLayer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+
+          // Pre-upgrade weekly lock survived boot while weekly was 100% @ Dec 10.
+          const persistedOnBoot = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+          assert.equal(persistedOnBoot.entries[cooldownKey]?.untilMs, staleUntilMs);
+
+          // Simulate background Ultra-upgrade refresh (wk = 20% @ Dec 12, checkedAt > staleRecordedAtMs + 60s).
+          const postUpgradeCheckedAt = "2026-12-08T08:59:00.000Z";
+          yield* Ref.update(providersRef, (providers) =>
+            providers.map((provider) =>
+              provider.instanceId === selection.instanceId
+                ? {
+                    ...provider,
+                    checkedAt: postUpgradeCheckedAt,
+                    usageLimits: makeLimits(
+                      [
+                        {
+                          id: "gemini-5h",
+                          usedPercent: 5,
+                          resetsAt: fiveHourResetsAt,
+                          windowDurationMins: 5 * 60,
+                        },
+                        {
+                          id: "gemini-weekly",
+                          usedPercent: 20,
+                          resetsAt: upgradedWkResetsAt,
+                          windowDurationMins: 7 * 24 * 60,
+                        },
+                      ],
+                      postUpgradeCheckedAt,
+                    ),
+                  }
+                : provider,
+            ),
+          );
+
+          // Without calling preflightSelection first, record a brand-new 2h cooldown.
+          const expectedNewUntilMs = bootNowMs + 2 * hourMs;
+          yield* failover.recordQuotaExhausted({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            resetAt: formatIso(expectedNewUntilMs),
+          });
+
+          const persistedAfterRecord = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+          assert.deepEqual(persistedAfterRecord.entries[cooldownKey], {
+            untilMs: expectedNewUntilMs,
+            recordedAtMs: bootNowMs,
+            accountEmail: "antigravity@example.com",
+          });
+
+          // Past 60s grace with refreshed checkedAt, the new 2h lock stays active.
+          yield* TestClock.adjust("2 minutes");
+          const afterTwoMinutesIso = formatIso(
+            yield* Effect.clockWith((clock) => clock.currentTimeMillis),
+          );
+          yield* Ref.update(providersRef, (providers) =>
+            providers.map((provider) =>
+              provider.instanceId === selection.instanceId
+                ? {
+                    ...provider,
+                    checkedAt: afterTwoMinutesIso,
+                    usageLimits: makeLimits(
+                      [
+                        {
+                          id: "gemini-5h",
+                          usedPercent: 5,
+                          resetsAt: fiveHourResetsAt,
+                          windowDurationMins: 5 * 60,
+                        },
+                        {
+                          id: "gemini-weekly",
+                          usedPercent: 20,
+                          resetsAt: upgradedWkResetsAt,
+                          windowDurationMins: 7 * 24 * 60,
+                        },
+                      ],
+                      afterTwoMinutesIso,
+                    ),
+                  }
+                : provider,
+            ),
+          );
+          assert.equal(
+            (yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }))
+              ?.toInstanceId,
+            ProviderInstanceId.make("antigravity_2"),
+          );
+
+          // Past 2h, the cooldown expires instead of remaining locked until Dec 10.
+          yield* TestClock.adjust("2 hours");
+          assert.isNull(yield* failover.preflightSelection({ projectId: PROJECT_ID, selection }));
+        }).pipe(Effect.provide(failoverLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves wildcard * cooldowns on boot sweep when provider reports an unscoped 0% window alongside a modelIds-scoped 100% window",
+    () =>
+      Effect.gen(function* () {
+        const formatIso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+        const minuteMs = 60_000;
+        const hourMs = 60 * minuteMs;
+        const dayMs = 24 * hourMs;
+        const bootNowMs = Date.parse("2026-12-08T09:00:00.000Z");
+        yield* TestClock.setTime(bootNowMs);
+
+        const { fs, path, configLayer, cooldownsFilePath } = yield* makeCooldownConfig(
+          process.cwd(),
+          "t3-agy-failover-r1e-wildcard-sweep-",
+        );
+        const checkedAt = formatIso(bootNowMs - minuteMs);
+        const fiveHourResetsAt = formatIso(bootNowMs + 5 * hourMs);
+        const models = [
+          makeAntigravityModel("gemini-4-neon", ["low", "medium", "high", "xhigh"]),
+          makeAntigravityModel("custom-model", ["low", "medium", "high"]),
+        ];
+
+        const antigravity = makeAntigravityProvider("antigravity", {
+          models,
+          checkedAt,
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                id: "gemini-5h",
+                kind: "session",
+                label: "Gemini 5h",
+                usedPercent: 0,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+              },
+              {
+                id: "custom-model-5h",
+                kind: "session",
+                label: "Custom Model 5h",
+                usedPercent: 100,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+                modelIds: ["custom-model"],
+              },
+            ],
+          },
+        });
+        const backup = makeAntigravityProvider("antigravity_2", {
+          models,
+          checkedAt,
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                id: "gemini-5h",
+                kind: "session",
+                label: "Gemini 5h",
+                usedPercent: 0,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+              },
+              {
+                id: "custom-model-5h",
+                kind: "session",
+                label: "Custom Model 5h",
+                usedPercent: 0,
+                resetsAt: fiveHourResetsAt,
+                windowDurationMins: 5 * 60,
+                modelIds: ["custom-model"],
+              },
+            ],
+          },
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([antigravity, backup]);
+        const initialProviders = yield* Ref.get(providersRef);
+
+        const wildcardKey = AntigravityFailover.antigravityCooldownKey(
+          antigravity.instanceId,
+          "custom-model",
+        );
+        assert.equal(wildcardKey, `${antigravity.instanceId}\0*`);
+        const seededWildcardEntry = {
+          recordedAtMs: bootNowMs - 10 * minuteMs,
+          untilMs: bootNowMs + 2 * dayMs,
+          accountEmail: "antigravity@example.com",
+        };
+
+        yield* fs.makeDirectory(path.dirname(cooldownsFilePath), { recursive: true });
+        yield* fs.writeFileString(
+          cooldownsFilePath,
+          `${JSON.stringify({ version: 1, entries: { [wildcardKey]: seededWildcardEntry } }, null, 2)}\n`,
+        );
+
+        const failoverLayer = AntigravityFailover.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              makeRegistryLayer(providersRef),
+              ServerSettingsService.layerTest(settingsForProviders(initialProviders)),
+              configLayer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const failover = yield* AntigravityFailover.AntigravityFailover;
+
+          const persistedOnBoot = yield* readPersistedCooldowns(fs, cooldownsFilePath);
+          assert.deepEqual(Object.keys(persistedOnBoot.entries), [wildcardKey]);
+          assert.deepEqual(persistedOnBoot.entries[wildcardKey], seededWildcardEntry);
+
+          // Confirm the preserved wildcard cooldown also enforces failover in RAM even below 100%.
+          yield* Ref.update(providersRef, (providers) =>
+            providers.map((provider) =>
+              provider.instanceId === antigravity.instanceId
+                ? {
+                    ...provider,
+                    usageLimits: {
+                      checkedAt,
+                      windows: [
+                        {
+                          id: "gemini-5h",
+                          kind: "session",
+                          label: "Gemini 5h",
+                          usedPercent: 0,
+                          resetsAt: fiveHourResetsAt,
+                          windowDurationMins: 5 * 60,
+                        },
+                        {
+                          id: "custom-model-5h",
+                          kind: "session",
+                          label: "Custom Model 5h",
+                          usedPercent: 99,
+                          resetsAt: fiveHourResetsAt,
+                          windowDurationMins: 5 * 60,
+                          modelIds: ["custom-model"],
+                        },
+                      ],
+                    },
+                  }
+                : provider,
+            ),
+          );
+          assert.equal(
+            (yield* failover.preflightSelection({
+              projectId: PROJECT_ID,
+              selection: { instanceId: antigravity.instanceId, model: "custom-model" },
+            }))?.toInstanceId,
+            backup.instanceId,
+          );
+        }).pipe(Effect.provide(failoverLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
 
 interface MockTurnOutcome {
@@ -1859,6 +3467,7 @@ function readPersistedCooldowns(fs: FileSystem.FileSystem, filePath: string) {
             {
               readonly untilMs: number;
               readonly recordedAtMs: number;
+              readonly initialRecordedAtMs?: number;
               readonly accountEmail?: string;
             }
           >;

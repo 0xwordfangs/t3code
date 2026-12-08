@@ -10,6 +10,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   type LimitAccount,
+  antigravityActiveMatchingWindows,
   antigravityModelQuotaBreakdown,
   antigravityModelQuotaFamily,
   antigravityModelUsedPercent,
@@ -334,7 +335,36 @@ describe("antigravity quota family helpers", () => {
       weeklyExpiredOnly: true,
       allExpired: true,
     });
-    expect(antigravityModelQuotaBreakdown(agy, now, "gemini-4-carbon")).toBeNull();
+    expect(antigravityModelQuotaBreakdown(agy, now, "gemini-4-carbon")).toEqual({
+      sessionUsedPercent: 25,
+      sessionExpiredOnly: false,
+      weeklyUsedPercent: 80,
+      weeklyExpiredOnly: false,
+      allExpired: false,
+    });
+    const withoutGeminiWindows = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "3p-5h",
+            kind: "session",
+            label: "3p 5h",
+            usedPercent: 40,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-argon-wtu-weekly",
+            kind: "weekly",
+            label: "Argon weekly",
+            usedPercent: 60,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(antigravityModelQuotaBreakdown(withoutGeminiWindows, now, "gemini-4-carbon")).toBeNull();
     expect(
       antigravityModelQuotaBreakdown(
         provider({ driver: ProviderDriverKind.make("codex") }),
@@ -342,6 +372,373 @@ describe("antigravity quota family helpers", () => {
         "gemini-4-neon",
       ),
     ).toBeNull();
+  });
+
+  it("falls back to umbrella gemini-5h and gemini-weekly windows for gemini-4-carbon", () => {
+    const checkedAt = "2026-09-03T11:00:00.000Z";
+    const pastReset = "2026-09-03T11:30:00.000Z";
+    const futureReset = "2026-09-03T16:00:00.000Z";
+
+    expect(antigravityWindowMatchesModel("gemini-5h", "gemini-4-carbon")).toBe(true);
+    expect(antigravityWindowMatchesModel("gemini-weekly", "gemini-4-carbon")).toBe(true);
+    expect(antigravityWindowMatchesModel("gemini-carbon-5h", "gemini-4-carbon")).toBe(true);
+    expect(antigravityWindowMatchesModel("gemini-carbon-5h", "gemini-4-neon")).toBe(false);
+    expect(antigravityWindowMatchesModel("3p-5h", "gemini-4-carbon")).toBe(false);
+    expect(antigravityWindowMatchesModel("gemini-argon-wtu-weekly", "gemini-4-carbon")).toBe(false);
+
+    const underLimit = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini 5h",
+            usedPercent: 25,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini weekly",
+            usedPercent: 80,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(
+      antigravityActiveMatchingWindows(underLimit, now, "gemini-4-carbon").map((w) => w.id),
+    ).toEqual(["gemini-5h", "gemini-weekly"]);
+    expect(antigravityModelUsedPercent(underLimit, now, "gemini-4-carbon")).toBe(80);
+    expect(exhaustedUsageWindow(underLimit, now, "gemini-4-carbon")).toBeUndefined();
+    expect(antigravityModelQuotaBreakdown(underLimit, now, "gemini-4-carbon")).toEqual({
+      sessionUsedPercent: 25,
+      sessionExpiredOnly: false,
+      weeklyUsedPercent: 80,
+      weeklyExpiredOnly: false,
+      allExpired: false,
+    });
+
+    const weeklyExhausted = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini 5h",
+            usedPercent: 25,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini weekly",
+            usedPercent: 100,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(
+      antigravityActiveMatchingWindows(weeklyExhausted, now, "gemini-4-carbon").map((w) => w.id),
+    ).toEqual(["gemini-5h", "gemini-weekly"]);
+    expect(antigravityModelUsedPercent(weeklyExhausted, now, "gemini-4-carbon")).toBe(100);
+    expect(exhaustedUsageWindow(weeklyExhausted, now, "gemini-4-carbon")?.id).toBe("gemini-weekly");
+    expect(antigravityModelQuotaBreakdown(weeklyExhausted, now, "gemini-4-carbon")).toEqual({
+      sessionUsedPercent: 25,
+      sessionExpiredOnly: false,
+      weeklyUsedPercent: 100,
+      weeklyExpiredOnly: false,
+      allExpired: false,
+    });
+
+    const sessionExhausted = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini 5h",
+            usedPercent: 100,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini weekly",
+            usedPercent: 40,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(
+      antigravityActiveMatchingWindows(sessionExhausted, now, "gemini-4-carbon").map((w) => w.id),
+    ).toEqual(["gemini-5h", "gemini-weekly"]);
+    expect(antigravityModelUsedPercent(sessionExhausted, now, "gemini-4-carbon")).toBe(100);
+    expect(exhaustedUsageWindow(sessionExhausted, now, "gemini-4-carbon")?.id).toBe("gemini-5h");
+    expect(antigravityModelQuotaBreakdown(sessionExhausted, now, "gemini-4-carbon")).toEqual({
+      sessionUsedPercent: 100,
+      sessionExpiredOnly: false,
+      weeklyUsedPercent: 40,
+      weeklyExpiredOnly: false,
+      allExpired: false,
+    });
+
+    const expiredUmbrella = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini 5h",
+            usedPercent: 100,
+            resetsAt: pastReset,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini weekly",
+            usedPercent: 40,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(
+      antigravityActiveMatchingWindows(expiredUmbrella, now, "gemini-4-carbon").map((w) => w.id),
+    ).toEqual(["gemini-weekly"]);
+    expect(exhaustedUsageWindow(expiredUmbrella, now, "gemini-4-carbon")).toBeUndefined();
+    expect(antigravityModelUsedPercent(expiredUmbrella, now, "gemini-4-carbon")).toBe(40);
+
+    const onlyUnrelatedPools = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "3p-5h",
+            kind: "session",
+            label: "3p 5h",
+            usedPercent: 100,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-argon-wtu-weekly",
+            kind: "weekly",
+            label: "Argon weekly",
+            usedPercent: 100,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(antigravityActiveMatchingWindows(onlyUnrelatedPools, now, "gemini-4-carbon")).toEqual(
+      [],
+    );
+    expect(antigravityModelUsedPercent(onlyUnrelatedPools, now, "gemini-4-carbon")).toBeNull();
+    expect(exhaustedUsageWindow(onlyUnrelatedPools, now, "gemini-4-carbon")).toBeUndefined();
+    expect(antigravityModelQuotaBreakdown(onlyUnrelatedPools, now, "gemini-4-carbon")).toBeNull();
+  });
+
+  it("isolates dedicated gemini-carbon-5h from gemini-4-neon while sharing umbrella gemini-weekly and keeping gemini-argon isolated", () => {
+    const checkedAt = "2026-09-03T11:00:00.000Z";
+    const futureReset = "2026-09-03T16:00:00.000Z";
+
+    const carbonOnlyExhausted = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini-carbon-5h",
+            kind: "session",
+            label: "Gemini Carbon 5h",
+            usedPercent: 100,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini 5h",
+            usedPercent: 20,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini weekly",
+            usedPercent: 40,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-argon-wtu-weekly",
+            kind: "weekly",
+            label: "Argon weekly",
+            usedPercent: 15,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(exhaustedUsageWindow(carbonOnlyExhausted, now, "gemini-4-carbon")?.id).toBe(
+      "gemini-carbon-5h",
+    );
+    expect(exhaustedUsageWindow(carbonOnlyExhausted, now, "gemini-4-neon")).toBeUndefined();
+    expect(exhaustedUsageWindow(carbonOnlyExhausted, now, "gemini-4-argon")).toBeUndefined();
+    expect(antigravityModelUsedPercent(carbonOnlyExhausted, now, "gemini-4-carbon")).toBe(100);
+    expect(antigravityModelUsedPercent(carbonOnlyExhausted, now, "gemini-4-neon")).toBe(40);
+    expect(antigravityModelUsedPercent(carbonOnlyExhausted, now, "gemini-4-argon")).toBe(15);
+    expect(
+      antigravityActiveMatchingWindows(carbonOnlyExhausted, now, "gemini-4-neon").map((w) => w.id),
+    ).toEqual(["gemini-5h", "gemini-weekly"]);
+    expect(antigravityModelQuotaBreakdown(carbonOnlyExhausted, now, "gemini-4-carbon")).toEqual({
+      sessionUsedPercent: 100,
+      sessionExpiredOnly: false,
+      weeklyUsedPercent: 40,
+      weeklyExpiredOnly: false,
+      allExpired: false,
+    });
+    expect(antigravityModelQuotaBreakdown(carbonOnlyExhausted, now, "gemini-4-neon")).toEqual({
+      sessionUsedPercent: 20,
+      sessionExpiredOnly: false,
+      weeklyUsedPercent: 40,
+      weeklyExpiredOnly: false,
+      allExpired: false,
+    });
+
+    const carbonWithoutDefault5h = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini-carbon-5h",
+            kind: "session",
+            label: "Gemini Carbon 5h",
+            usedPercent: 100,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini weekly",
+            usedPercent: 40,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(exhaustedUsageWindow(carbonWithoutDefault5h, now, "gemini-4-carbon")?.id).toBe(
+      "gemini-carbon-5h",
+    );
+    expect(exhaustedUsageWindow(carbonWithoutDefault5h, now, "gemini-4-neon")).toBeUndefined();
+    expect(antigravityModelQuotaBreakdown(carbonWithoutDefault5h, now, "gemini-4-neon")).toEqual({
+      sessionUsedPercent: null,
+      sessionExpiredOnly: false,
+      weeklyUsedPercent: 40,
+      weeklyExpiredOnly: false,
+      allExpired: false,
+    });
+
+    const umbrellaSessionExhausted = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini-carbon-5h",
+            kind: "session",
+            label: "Gemini Carbon 5h",
+            usedPercent: 15,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini 5h",
+            usedPercent: 100,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini weekly",
+            usedPercent: 40,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-argon-wtu-weekly",
+            kind: "weekly",
+            label: "Argon weekly",
+            usedPercent: 15,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(exhaustedUsageWindow(umbrellaSessionExhausted, now, "gemini-4-carbon")?.id).toBe(
+      "gemini-5h",
+    );
+    expect(exhaustedUsageWindow(umbrellaSessionExhausted, now, "gemini-4-neon")?.id).toBe(
+      "gemini-5h",
+    );
+    expect(exhaustedUsageWindow(umbrellaSessionExhausted, now, "gemini-4-argon")).toBeUndefined();
+
+    const onlyUmbrellaWeeklyAt100 = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini-carbon-5h",
+            kind: "session",
+            label: "Gemini Carbon 5h",
+            usedPercent: 15,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini 5h",
+            usedPercent: 20,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini weekly",
+            usedPercent: 100,
+            resetsAt: futureReset,
+          },
+          {
+            id: "gemini-argon-wtu-weekly",
+            kind: "weekly",
+            label: "Argon weekly",
+            usedPercent: 15,
+            resetsAt: futureReset,
+          },
+        ],
+      },
+    });
+    expect(exhaustedUsageWindow(onlyUmbrellaWeeklyAt100, now, "gemini-4-carbon")?.id).toBe(
+      "gemini-weekly",
+    );
+    expect(exhaustedUsageWindow(onlyUmbrellaWeeklyAt100, now, "gemini-4-neon")?.id).toBe(
+      "gemini-weekly",
+    );
+    expect(exhaustedUsageWindow(onlyUmbrellaWeeklyAt100, now, "gemini-4-argon")).toBeUndefined();
+    expect(antigravityModelUsedPercent(onlyUmbrellaWeeklyAt100, now, "gemini-4-carbon")).toBe(100);
+    expect(antigravityModelUsedPercent(onlyUmbrellaWeeklyAt100, now, "gemini-4-neon")).toBe(100);
+    expect(antigravityModelUsedPercent(onlyUmbrellaWeeklyAt100, now, "gemini-4-argon")).toBe(15);
   });
 });
 

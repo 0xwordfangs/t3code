@@ -55,34 +55,14 @@ export function antigravityWindowMatchesModel(windowId: string, model: string): 
     pool === undefined ||
     family === undefined ||
     pool === family ||
+    (pool === "gemini" && family === "gemini-carbon") ||
     (pool === "3p" && (family === "claude" || family === "gpt"))
   );
 }
 
-export function antigravityModelUsedPercent(
-  provider: ServerProvider | undefined,
-  now: number,
-  model: string,
-): number | null {
-  if (provider?.driver !== "antigravity") return null;
-  const windows = provider.usageLimits?.windows ?? [];
-  const matching = windows.filter(
-    (window) =>
-      antigravityWindowMatchesModel(window.id, model) &&
-      (window.modelIds === undefined || window.modelIds.includes(model)) &&
-      (window.providerIds === undefined ||
-        window.providerIds.includes(model.split("/")[0] ?? "")) &&
-      (!window.resetsAt ||
-        !Number.isFinite(Date.parse(window.resetsAt)) ||
-        Date.parse(window.resetsAt) > now),
-  );
-  if (matching.length === 0) return null;
-  return matching.reduce((max, window) => Math.max(max, window.usedPercent ?? 0), 0);
-}
-
 const ANTIGRAVITY_WEEKLY_WINDOW_MINS = 7 * 24 * 60;
 
-function isAntigravityWeeklyWindow(window: ServerProviderUsageWindow): boolean {
+export function isAntigravityWeeklyWindow(window: ServerProviderUsageWindow): boolean {
   return (
     window.kind === "weekly" ||
     (window.kind === "other" &&
@@ -98,6 +78,40 @@ function isUsageWindowActive(window: ServerProviderUsageWindow, now: number): bo
     !Number.isFinite(Date.parse(window.resetsAt)) ||
     Date.parse(window.resetsAt) > now
   );
+}
+
+function antigravityMatchingWindows(
+  provider: ServerProvider | undefined,
+  model: string,
+): readonly ServerProviderUsageWindow[] {
+  if (provider?.driver !== "antigravity") return [];
+  const windows = provider.usageLimits?.windows ?? [];
+  return windows.filter(
+    (window) =>
+      antigravityWindowMatchesModel(window.id, model) &&
+      (window.modelIds === undefined || window.modelIds.includes(model)) &&
+      (window.providerIds === undefined || window.providerIds.includes(model.split("/")[0] ?? "")),
+  );
+}
+
+export function antigravityActiveMatchingWindows(
+  provider: ServerProvider | undefined,
+  now: number,
+  model: string,
+): readonly ServerProviderUsageWindow[] {
+  return antigravityMatchingWindows(provider, model).filter((window) =>
+    isUsageWindowActive(window, now),
+  );
+}
+
+export function antigravityModelUsedPercent(
+  provider: ServerProvider | undefined,
+  now: number,
+  model: string,
+): number | null {
+  const matching = antigravityActiveMatchingWindows(provider, now, model);
+  if (matching.length === 0) return null;
+  return matching.reduce((max, window) => Math.max(max, window.usedPercent ?? 0), 0);
 }
 
 function summarizeAntigravityWindowBucket(
@@ -126,14 +140,7 @@ export function antigravityModelQuotaBreakdown(
   now: number,
   model: string,
 ): AntigravityModelQuotaBreakdown | null {
-  if (provider?.driver !== "antigravity") return null;
-  const windows = provider.usageLimits?.windows ?? [];
-  const matching = windows.filter(
-    (window) =>
-      antigravityWindowMatchesModel(window.id, model) &&
-      (window.modelIds === undefined || window.modelIds.includes(model)) &&
-      (window.providerIds === undefined || window.providerIds.includes(model.split("/")[0] ?? "")),
-  );
+  const matching = antigravityMatchingWindows(provider, model);
   if (matching.length === 0) return null;
   const session = summarizeAntigravityWindowBucket(
     matching.filter((window) => !isAntigravityWeeklyWindow(window)),
@@ -165,9 +172,7 @@ export function exhaustedUsageWindow(
       (model === undefined ||
         window.providerIds === undefined ||
         window.providerIds.includes(model.split("/")[0] ?? "")) &&
-      (!window.resetsAt ||
-        !Number.isFinite(Date.parse(window.resetsAt)) ||
-        Date.parse(window.resetsAt) > now),
+      isUsageWindowActive(window, now),
   );
   if (model === undefined) return exhausted[0];
   switch (provider?.driver) {

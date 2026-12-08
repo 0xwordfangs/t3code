@@ -8,6 +8,7 @@ import {
   type ProviderOptionSelection,
   type ServerProvider,
   type ServerProviderModel,
+  type ServerProviderUsageWindow,
   type ServerSettings,
 } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -15,10 +16,12 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import {
+  antigravityActiveMatchingWindows,
   antigravityModelQuotaBreakdown,
   antigravityModelQuotaFamily,
   antigravityModelUsedPercent,
   exhaustedUsageWindow,
+  isAntigravityWeeklyWindow,
 } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -39,6 +42,9 @@ import * as ServerSettingsService from "../serverSettings.ts";
 
 const DEFAULT_ANTIGRAVITY_QUOTA_COOLDOWN_MS = 5 * 60 * 1_000;
 const ANTIGRAVITY_COOLDOWN_EARLY_CLEAR_GRACE_MS = 60 * 1_000;
+const ANTIGRAVITY_SESSION_WINDOW_MAX_MS = 5 * 60 * 60 * 1_000;
+const ANTIGRAVITY_RESET_CLOCK_TOLERANCE_MS = 60 * 1_000;
+const ANTIGRAVITY_WARM_ACP_CYCLE_RACE_TOLERANCE_MS = 5 * 60 * 1_000;
 const MAX_ANTIGRAVITY_QUOTA_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1_000;
 const ANTIGRAVITY_WEEKLY_HEADROOM_THRESHOLD = 90;
 const ANTIGRAVITY_RESERVATION_TTL_MS = 30_000;
@@ -48,12 +54,14 @@ const FAILOVER_COMPATIBLE_AUTH_TYPE = "oauth-personal";
 export interface AntigravityQuotaCooldownEntry {
   readonly untilMs: number;
   readonly recordedAtMs: number;
+  readonly initialRecordedAtMs?: number;
   readonly accountEmail?: string;
 }
 
 const PersistedAntigravityCooldownEntrySchema = Schema.Struct({
   untilMs: Schema.Finite,
   recordedAtMs: Schema.Finite,
+  initialRecordedAtMs: Schema.optional(Schema.Finite),
   accountEmail: Schema.optional(Schema.String),
 });
 
@@ -158,6 +166,88 @@ function representativeModelForQuotaFamily(quotaFamily: string): string {
   }
 }
 
+function hasWeeklyWindowResetSinceCooldown(input: {
+  readonly window: ServerProviderUsageWindow;
+  readonly entry: AntigravityQuotaCooldownEntry;
+  readonly initialRecordedAtMs: number;
+  readonly maxPlausibleResetMs: number;
+  readonly isWeeklyCooldown: boolean;
+}): boolean {
+  const { window, entry, initialRecordedAtMs, maxPlausibleResetMs, isWeeklyCooldown } = input;
+  const resetsAtMs = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+  if (!Number.isFinite(resetsAtMs)) return false;
+  // Reject synthetic far-future sentinels (e.g. 2099-01-01) so they cannot look like a fresh weekly cycle.
+  if (resetsAtMs > maxPlausibleResetMs) {
+    return false;
+  }
+  // Require the reported reset time to strictly advance past the recorded cooldown target.
+  if (resetsAtMs <= entry.untilMs + ANTIGRAVITY_RESET_CLOCK_TOLERANCE_MS) {
+    return false;
+  }
+  if (window.windowDurationMins === undefined || window.windowDurationMins <= 0) {
+    return false;
+  }
+  const cycleStartMs = resetsAtMs - window.windowDurationMins * 60_000;
+  return isWeeklyCooldown
+    ? cycleStartMs >= initialRecordedAtMs - ANTIGRAVITY_WARM_ACP_CYCLE_RACE_TOLERANCE_MS
+    : cycleStartMs > initialRecordedAtMs + ANTIGRAVITY_RESET_CLOCK_TOLERANCE_MS;
+}
+
+function hasAntigravityQuotaResetSinceCooldown(input: {
+  readonly provider: ServerProvider;
+  readonly model: string;
+  readonly entry: AntigravityQuotaCooldownEntry;
+  readonly checkedAtMs: number;
+  readonly nowMs: number;
+}): boolean {
+  const { provider, model, entry, checkedAtMs, nowMs } = input;
+  const evalAtMs = Math.min(checkedAtMs, nowMs);
+  if (antigravityModelUsedPercent(provider, evalAtMs, model) === 0) {
+    return true;
+  }
+  const initialRecordedAtMs = entry.initialRecordedAtMs ?? entry.recordedAtMs;
+  const origDurationMs = entry.untilMs - initialRecordedAtMs;
+  if (
+    !Number.isFinite(origDurationMs) ||
+    origDurationMs <= DEFAULT_ANTIGRAVITY_QUOTA_COOLDOWN_MS ||
+    origDurationMs >= MAX_ANTIGRAVITY_QUOTA_COOLDOWN_MS
+  ) {
+    return false;
+  }
+  const activeMatching = antigravityActiveMatchingWindows(provider, evalAtMs, model);
+  const activeWeekly = activeMatching.filter(isAntigravityWeeklyWindow);
+  if (activeWeekly.length === 0) {
+    return false;
+  }
+  const maxPlausibleResetMs =
+    evalAtMs + MAX_ANTIGRAVITY_QUOTA_COOLDOWN_MS + ANTIGRAVITY_RESET_CLOCK_TOLERANCE_MS;
+  const isWeeklyCooldown =
+    origDurationMs > ANTIGRAVITY_SESSION_WINDOW_MAX_MS + ANTIGRAVITY_RESET_CLOCK_TOLERANCE_MS;
+  const activeSession = activeMatching.filter((window) => !isAntigravityWeeklyWindow(window));
+  const noSessionAnchoredToCooldown = activeSession.every((window) => {
+    if ((window.usedPercent ?? 0) === 0) return true;
+    if (!window.resetsAt) return false;
+    const resetsAtMs = Date.parse(window.resetsAt);
+    if (!Number.isFinite(resetsAtMs) || resetsAtMs > maxPlausibleResetMs) {
+      return false;
+    }
+    if (Math.abs(resetsAtMs - entry.untilMs) <= ANTIGRAVITY_RESET_CLOCK_TOLERANCE_MS) {
+      return false;
+    }
+    return isWeeklyCooldown || resetsAtMs > entry.untilMs + ANTIGRAVITY_RESET_CLOCK_TOLERANCE_MS;
+  });
+  if (!noSessionAnchoredToCooldown) return false;
+  return activeWeekly.every((window) =>
+    hasWeeklyWindowResetSinceCooldown({
+      window,
+      entry,
+      initialRecordedAtMs,
+      maxPlausibleResetMs,
+      isWeeklyCooldown,
+    }),
+  );
+}
+
 function isAntigravityCooldownActive(input: {
   readonly provider: ServerProvider;
   readonly model: string;
@@ -175,14 +265,22 @@ function isAntigravityCooldownActive(input: {
   const limits = provider.usageLimits;
   if (limits !== undefined && !limits.unavailable) {
     const checkedAtMs = Date.parse(limits.checkedAt);
-    const usedPercent = antigravityModelUsedPercent(provider, nowMs, model);
     // Require both a grace window (so the immediate refresh triggered by `recordQuotaExhausted`
-    // cannot cancel its own cooldown on a stale/burst summary) and a matching 0% reset window.
+    // cannot cancel its own cooldown on a stale/burst summary) and proof that quota has reset
+    // since the cooldown was recorded.
     if (
       Number.isFinite(checkedAtMs) &&
       checkedAtMs >= entry.recordedAtMs + ANTIGRAVITY_COOLDOWN_EARLY_CLEAR_GRACE_MS &&
-      usedPercent === 0 &&
-      exhaustedUsageWindow(provider, nowMs, model) === undefined
+      checkedAtMs <= nowMs + ANTIGRAVITY_RESET_CLOCK_TOLERANCE_MS &&
+      exhaustedUsageWindow(provider, checkedAtMs, model) === undefined &&
+      exhaustedUsageWindow(provider, nowMs, model) === undefined &&
+      hasAntigravityQuotaResetSinceCooldown({
+        provider,
+        model,
+        entry,
+        checkedAtMs,
+        nowMs,
+      })
     ) {
       return false;
     }
@@ -546,9 +644,16 @@ export const layer = Layer.effect(
                 entry.untilMs > startupNowMs
               ) {
                 const accountEmail = normalizeAccountEmail(entry.accountEmail);
+                const initialRecordedAtMs =
+                  entry.initialRecordedAtMs !== undefined &&
+                  entry.initialRecordedAtMs >= 0 &&
+                  entry.initialRecordedAtMs <= entry.recordedAtMs
+                    ? entry.initialRecordedAtMs
+                    : undefined;
                 initialCooldowns.set(key, {
                   untilMs: entry.untilMs,
                   recordedAtMs: entry.recordedAtMs,
+                  ...(initialRecordedAtMs === undefined ? {} : { initialRecordedAtMs }),
                   ...(accountEmail === undefined ? {} : { accountEmail }),
                 });
               }
@@ -630,7 +735,7 @@ export const layer = Layer.effect(
 
     const sweepStaleCooldowns = Effect.fn("AntigravityFailover.sweepStaleCooldowns")(function* (
       providers: ReadonlyArray<ServerProvider>,
-      requestedModel: string,
+      requestedModel: string | undefined,
       nowMs: number,
     ) {
       const providerById = new Map(providers.map((provider) => [provider.instanceId, provider]));
@@ -672,7 +777,10 @@ export const layer = Layer.effect(
                 mutated = true;
                 continue;
               }
-              if (key === antigravityCooldownKey(provider.instanceId, requestedModel)) {
+              if (
+                requestedModel !== undefined &&
+                key === antigravityCooldownKey(provider.instanceId, requestedModel)
+              ) {
                 if (
                   !isAntigravityCooldownActive({
                     provider,
@@ -717,6 +825,12 @@ export const layer = Layer.effect(
       }
       return cooldowns;
     });
+
+    if (initialCooldowns.size > 0) {
+      const bootProviders = yield* providerRegistry.getProviders;
+      const bootNowMs = yield* Clock.currentTimeMillis;
+      yield* sweepStaleCooldowns(bootProviders, undefined, bootNowMs);
+    }
 
     const readActiveLoadByInstance = Effect.fn("AntigravityFailover.readActiveLoadByInstance")(
       function* () {
@@ -965,6 +1079,14 @@ export const layer = Layer.effect(
               }
             }
             const existing = next.get(key);
+            const existingActive =
+              existing !== undefined &&
+              isAntigravityCooldownActive({
+                provider: current,
+                model: input.model,
+                entry: existing,
+                nowMs,
+              });
             const sameAccount =
               existing !== undefined &&
               (existing.accountEmail === undefined ||
@@ -972,10 +1094,11 @@ export const layer = Layer.effect(
                 existing.accountEmail === accountEmail);
             next.set(
               key,
-              sameAccount && existing.untilMs > untilMs
+              existing !== undefined && existingActive && sameAccount && existing.untilMs >= untilMs
                 ? {
                     ...existing,
                     recordedAtMs: Math.max(existing.recordedAtMs, nowMs),
+                    initialRecordedAtMs: existing.initialRecordedAtMs ?? existing.recordedAtMs,
                     ...(accountEmail === undefined ? {} : { accountEmail }),
                   }
                 : entry,
